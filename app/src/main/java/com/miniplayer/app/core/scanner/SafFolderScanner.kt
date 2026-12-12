@@ -16,6 +16,7 @@ import com.miniplayer.app.core.db.MovedMediaUpdate
 import com.miniplayer.app.core.db.SafRootRow
 import com.miniplayer.app.core.db.ScannedFolderRow
 import com.miniplayer.app.core.db.joinRelSegments
+import com.miniplayer.app.core.diag.AppDiagLog
 import com.miniplayer.app.core.i18n.AppStrings
 import com.miniplayer.app.core.metadata.ArtistSplitter
 import com.miniplayer.app.core.metadata.AudioTagCodec
@@ -776,17 +777,19 @@ class SafFolderScanner(
         val probe = dataSource.probeRootMountState(root.treeUri, root.treeDocId, root.isWritable)
         when (probe) {
             SafVolumeProbe.PermissionRevoked -> {
+                AppDiagLog.log(AppDiagLog.TAG_SCAN, "root=${root.rootId} probe=PERMISSION_REVOKED")
                 repository.backend.updateSafRootStatus(root.rootId, MountState.PERMISSION_REVOKED)
                 repository.refreshNow()
                 return
             }
             SafVolumeProbe.OfflineUnmounted -> {
+                AppDiagLog.log(AppDiagLog.TAG_SCAN, "root=${root.rootId} probe=OFFLINE_UNMOUNTED")
                 repository.backend.updateSafRootStatus(root.rootId, MountState.OFFLINE_UNMOUNTED)
                 repository.refreshNow()
                 return
             }
             is SafVolumeProbe.Mounted -> {
-                // Proceed with mounted traversal
+                AppDiagLog.log(AppDiagLog.TAG_SCAN, "scan start root=${root.rootId} incremental=$incremental")
             }
         }
         val mounted = probe as SafVolumeProbe.Mounted
@@ -1151,10 +1154,18 @@ class SafFolderScanner(
                 hasCompleteFolderScan = true,
             )
             repository.refreshNow()
+            AppDiagLog.log(
+                AppDiagLog.TAG_SCAN,
+                "scan done root=${root.rootId} upserted=${upsertedItems.size} moved=${movedUpdates.size} deleted=${deletedIds.size}",
+            )
         } catch (_: VolumeDisconnectedException) {
             // Mid-scan OTG/SD disconnect guard: mark OFFLINE_UNMOUNTED and DO NOT prune any records!
+            AppDiagLog.log(AppDiagLog.TAG_SCAN, "scan aborted root=${root.rootId} reason=volume_disconnected")
             repository.backend.updateSafRootStatus(root.rootId, MountState.OFFLINE_UNMOUNTED)
             repository.refreshNow()
+        } catch (t: Throwable) {
+            AppDiagLog.log(AppDiagLog.TAG_SCAN, "scan error root=${root.rootId} ${t.javaClass.simpleName}: ${t.message}")
+            throw t
         } finally {
             _scanProgress.value = _scanProgress.value.copy(isScanning = false)
         }

@@ -382,6 +382,13 @@ fun SettingsScreen(
             savedEmail = agentFeedbackEmail,
             onSaveEmail = { email -> viewModel.saveAgentFeedbackEmail(email) },
             onBuildDiagnostics = { attachmentName -> viewModel.buildFeedbackDiagnostics(attachmentName) },
+            onStageDiagnosticLog = { subject, title, details ->
+                viewModel.stageRecentDiagnosticLog(
+                    subject = subject,
+                    userTitle = title,
+                    userDescription = details,
+                )
+            },
             onEmitMessage = { msg -> viewModel.emitMessage(msg) },
             onDismiss = { showFeedbackSheet = false },
         )
@@ -404,6 +411,7 @@ private fun AgentFeedbackSheet(
     savedEmail: String,
     onSaveEmail: (String) -> Boolean,
     onBuildDiagnostics: (String?) -> com.miniplayer.app.core.feedback.FeedbackDiagnostics,
+    onStageDiagnosticLog: suspend (subject: String, title: String, details: String) -> StagedFeedbackAttachment?,
     onEmitMessage: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -417,8 +425,10 @@ private fun AgentFeedbackSheet(
     var summaryInput by remember { mutableStateOf("") }
     var detailsInput by remember { mutableStateOf("") }
     var includeDiagnostics by remember { mutableStateOf(true) }
+    var includeRecentLogs by remember { mutableStateOf(true) }
     var stagedAttachment by remember { mutableStateOf<StagedFeedbackAttachment?>(null) }
     var isStagingImage by remember { mutableStateOf(false) }
+    var isSendingFeedback by remember { mutableStateOf(false) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -461,7 +471,7 @@ private fun AgentFeedbackSheet(
         null
     }
     val hasContent = AgentFeedbackHelper.hasFeedbackContent(summaryInput, detailsInput, hasAttachment)
-    val canSend = !isStagingImage &&
+    val canSend = !isStagingImage && !isSendingFeedback &&
         AgentFeedbackHelper.canSendFeedback(normalizedEmail, summaryInput, detailsInput, hasAttachment)
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -642,6 +652,38 @@ private fun AgentFeedbackSheet(
                 }
             }
 
+            // Default-ON Recent ~10 min Diagnostic Logs Switch (does not bypass content gate)
+            Surface(
+                onClick = { includeRecentLogs = !includeRecentLogs },
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = s.feedbackIncludeLogsTitle,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = s.feedbackIncludeLogsSubtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = includeRecentLogs,
+                        onCheckedChange = { includeRecentLogs = it },
+                    )
+                }
+            }
+
             val sendBlockedHint = when {
                 normalizedEmail.isEmpty() -> s.feedbackHintMissingEmail
                 !hasContent -> s.feedbackHintMissingContent
@@ -662,6 +704,7 @@ private fun AgentFeedbackSheet(
             ) {
                 TextButton(
                     onClick = onDismiss,
+                    enabled = !isSendingFeedback,
                     modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                 ) {
                     Text(s.cancel)
@@ -678,38 +721,55 @@ private fun AgentFeedbackSheet(
                             return@Button
                         }
                         onSaveEmail(targetEmail)
-                        val diagnostics = if (includeDiagnostics || stagedAttachment != null) {
-                            onBuildDiagnostics(stagedAttachment?.displayName)
-                        } else {
-                            null
-                        }
-                        val payload = AgentFeedbackHelper.buildPayload(
-                            request = AgentFeedbackRequest(
-                                recipientEmail = targetEmail,
-                                summary = summaryInput,
-                                details = detailsInput,
-                                versionName = BuildConfig.VERSION_NAME,
-                                includeDiagnostics = includeDiagnostics,
-                                diagnostics = diagnostics,
-                                hasAttachment = stagedAttachment != null,
-                            ),
-                            language = resolvedLanguage,
-                        )
-                        val launched = AgentFeedbackLauncher.launchFeedbackEmail(
-                            context = context,
-                            payload = payload,
-                            attachment = stagedAttachment,
-                        )
-                        if (launched) {
-                            onDismiss()
-                        } else {
-                            onEmitMessage(s.feedbackNoMailClient)
+                        val currentSummary = summaryInput
+                        val currentDetails = detailsInput
+                        val currentImage = stagedAttachment
+                        val shouldIncludeDiag = includeDiagnostics
+                        val shouldIncludeLogs = includeRecentLogs
+                        isSendingFeedback = true
+                        scope.launch {
+                            val diagnostics = if (shouldIncludeDiag || currentImage != null) {
+                                onBuildDiagnostics(currentImage?.displayName)
+                            } else {
+                                null
+                            }
+                            val payload = AgentFeedbackHelper.buildPayload(
+                                request = AgentFeedbackRequest(
+                                    recipientEmail = targetEmail,
+                                    summary = currentSummary,
+                                    details = currentDetails,
+                                    versionName = BuildConfig.VERSION_NAME,
+                                    includeDiagnostics = shouldIncludeDiag,
+                                    diagnostics = diagnostics,
+                                    hasAttachment = currentImage != null,
+                                ),
+                                language = resolvedLanguage,
+                            )
+                            val stagedLog = if (shouldIncludeLogs) {
+                                runCatching {
+                                    onStageDiagnosticLog(payload.subject, currentSummary, currentDetails)
+                                }.getOrNull()
+                            } else {
+                                null
+                            }
+                            val allAttachments = listOfNotNull(currentImage, stagedLog)
+                            val launched = AgentFeedbackLauncher.launchFeedbackEmail(
+                                context = context,
+                                payload = payload,
+                                attachments = allAttachments,
+                            )
+                            isSendingFeedback = false
+                            if (launched) {
+                                onDismiss()
+                            } else {
+                                onEmitMessage(s.feedbackNoMailClient)
+                            }
                         }
                     },
                     enabled = canSend,
                     modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                 ) {
-                    Text(s.feedbackEntryTitle)
+                    Text(if (isSendingFeedback) s.feedbackSending else s.feedbackEntryTitle)
                 }
             }
         }

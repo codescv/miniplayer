@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Process
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,6 +14,10 @@ import com.miniplayer.app.BuildConfig
 import com.miniplayer.app.core.CoreRegistry
 import com.miniplayer.app.core.MiniPlayerCoreProvider
 import com.miniplayer.app.core.db.MediaRepository
+import com.miniplayer.app.core.diag.AndroidLogcatReader
+import com.miniplayer.app.core.diag.AppDiagLog
+import com.miniplayer.app.core.diag.CrashLogRecorder
+import com.miniplayer.app.core.diag.FeedbackLogContext
 import com.miniplayer.app.core.feedback.AgentFeedbackHelper
 import com.miniplayer.app.core.feedback.FeedbackDiagnostics
 import com.miniplayer.app.core.i18n.AppLanguage
@@ -414,6 +419,7 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun onAppForegrounded() {
+        AppDiagLog.log(AppDiagLog.TAG_APP, "foregrounded roots=${safRoots.value.size}")
         resumePendingInstallIfPermitted()
         val now = System.currentTimeMillis()
         if (scanProgress.value.isScanning || now - lastForegroundScanAtMs < 1_500L) return
@@ -962,6 +968,7 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
     fun setAppLanguage(language: AppLanguage) {
         AppLocaleHolder.setPreference(language)
+        AppDiagLog.log(AppDiagLog.TAG_APP, "language=${language.name} resolved=${AppLocaleHolder.activeLanguage.name}")
         updateAppSettings { it.copy(appLanguage = language) }
     }
 
@@ -1036,14 +1043,81 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
+    suspend fun stageRecentDiagnosticLog(
+        subject: String,
+        userTitle: String,
+        userDescription: String,
+    ): StagedFeedbackAttachment = withContext(Dispatchers.IO) {
+        val app = getApplication<Application>()
+        val nowMs = System.currentTimeMillis()
+        val snap = playbackSnapshot.value
+        val practiceActive = isPracticeModeActive.value
+        val ps = practiceState.value
+        val stateLines = buildList {
+            add("roots=${safRoots.value.size} items=${allMediaItems.value.size} playlists=${playlists.value.size}")
+            snap.currentItem?.let { item ->
+                add(
+                    "track id=${item.itemId} isVideo=${item.isVideo} playing=${snap.isPlaying} " +
+                        "posMs=${snap.positionMs} durMs=${snap.durationMs} practice=$practiceActive",
+                )
+            }
+            if (practiceActive) {
+                add(
+                    "practice speed=${ps.practiceSpeed} pitch=${ps.pitchSemitones}st/${ps.pitchCents}c " +
+                        "loop=${ps.loopEnabled} a=${ps.activeAMs} b=${ps.activeBMs}",
+                )
+            }
+        }
+        val modelDesc = listOfNotNull(
+            Build.MANUFACTURER?.trim()?.takeIf { it.isNotEmpty() },
+            Build.MODEL?.trim()?.takeIf { it.isNotEmpty() },
+        ).distinct().joinToString(" ")
+        val logContext = FeedbackLogContext(
+            subject = subject,
+            projectAlias = AgentFeedbackHelper.PROJECT_ROUTING_PREFIX,
+            userTitle = userTitle,
+            userDescription = userDescription,
+            appVersion = BuildConfig.VERSION_NAME,
+            versionCode = BuildConfig.VERSION_CODE,
+            osVersion = "Android ${Build.VERSION.RELEASE ?: "?"} (SDK ${Build.VERSION.SDK_INT})",
+            deviceModel = modelDesc,
+            localeTag = AppLocaleHolder.activeLanguage.name.lowercase(),
+            uptimeMs = (nowMs - AppDiagLog.processStartMs).coerceAtLeast(0L),
+            stateSnapshotLines = stateLines,
+        )
+        val previousCrash = CrashLogRecorder.readRecentCrash(
+            crashFile = CrashLogRecorder.crashFileIn(app.filesDir),
+            nowMs = nowMs,
+        )
+        val systemLogLines = AndroidLogcatReader().readRecent(pid = Process.myPid())
+        val content = AppDiagLog.shared.exportRecentFeedbackLog(
+            context = logContext,
+            previousCrash = previousCrash,
+            systemLogLines = systemLogLines,
+            nowMs = nowMs,
+        )
+        val fileName = AppDiagLog.exportFileName(nowMs)
+        AgentFeedbackLauncher.stageDiagnosticLog(
+            context = app,
+            fileName = fileName,
+            content = content,
+        )
+    }
+
     fun checkForAppUpdates() {
         if (_updateState.value is UiUpdateState.Checking || _updateState.value is UiUpdateState.Downloading) return
         _updateState.value = UiUpdateState.Checking
+        AppDiagLog.log(AppDiagLog.TAG_UPDATE, "check start current=${BuildConfig.VERSION_NAME}")
         viewModelScope.launch {
             try {
                 val info = core.updater.checkForUpdates(includePreRelease = false)
+                AppDiagLog.log(
+                    AppDiagLog.TAG_UPDATE,
+                    "check done latest=${info.latestTag} updateAvailable=${info.updateAvailable}",
+                )
                 _updateState.value = UiUpdateState.Checked(info)
             } catch (e: Throwable) {
+                AppDiagLog.log(AppDiagLog.TAG_UPDATE, "check error ${e.javaClass.simpleName}: ${e.message}")
                 _updateState.value = UiUpdateState.Error(e.message ?: AppStrings.current().msgUpdateCheckFailed)
             }
         }
@@ -1059,6 +1133,7 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
     ) {
         if (_updateState.value is UiUpdateState.Downloading) return
         _updateState.value = UiUpdateState.Downloading(info, 0L, info.apkSizeBytes)
+        AppDiagLog.log(AppDiagLog.TAG_UPDATE, "download start tag=${info.latestTag} bytes=${info.apkSizeBytes}")
         viewModelScope.launch {
             val apkFile = try {
                 core.updater.downloadAndVerifyUpdate(info) { downloaded, total ->
@@ -1067,9 +1142,11 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
+                AppDiagLog.log(AppDiagLog.TAG_UPDATE, "download error ${e.javaClass.simpleName}: ${e.message}")
                 _updateState.value = UiUpdateState.Error(e.message ?: AppStrings.current().msgUpdateDownloadFailed)
                 return@launch
             }
+            AppDiagLog.log(AppDiagLog.TAG_UPDATE, "download verified tag=${info.latestTag}")
             _updateState.value = UiUpdateState.ReadyToInstall(info, apkFile)
             if (onReadyToInstall != null) onReadyToInstall(apkFile) else requestInstallApk(apkFile)
         }

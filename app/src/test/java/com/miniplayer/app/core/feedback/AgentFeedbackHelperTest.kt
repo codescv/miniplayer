@@ -70,32 +70,32 @@ class AgentFeedbackHelperTest {
     }
 
     @Test
-    fun `formatSubject enforces play routing prefix v1_0_18 tag strips debug suffix and sanitizes summary`() {
+    fun `formatSubject enforces play routing prefix v1_0_19 tag strips debug suffix and sanitizes summary`() {
         assertEquals(
-            "play: [v1.0.18] 练习模式希望支持导出循环片段",
+            "play: [v1.0.19] 练习模式希望支持导出循环片段",
             AgentFeedbackHelper.formatSubject(
                 summary = "练习模式希望支持导出循环片段",
-                versionName = "1.0.18",
+                versionName = "1.0.19",
             ),
         )
-        // Debug build suffix (-DEBUG) must normalize cleanly to [v1.0.18] and collapse newlines to single space
+        // Debug build suffix (-DEBUG) must normalize cleanly to [v1.0.19] and collapse newlines to single space
         assertEquals(
-            "play: [v1.0.18] 五轨混音 音量记忆优化",
+            "play: [v1.0.19] 五轨混音 音量记忆优化",
             AgentFeedbackHelper.formatSubject(
                 summary = "  五轨混音\n\t音量记忆优化  ",
-                versionName = "1.0.18-DEBUG",
+                versionName = "1.0.19-DEBUG",
             ),
         )
-        // Leading 'v' is not doubled and blank versionName falls back to v1.0.18
+        // Leading 'v' is not doubled and blank versionName falls back to v1.0.19
         assertEquals(
-            "play: [v1.0.18] 歌词字体大小调节",
+            "play: [v1.0.19] 歌词字体大小调节",
             AgentFeedbackHelper.formatSubject(
                 summary = "歌词字体大小调节",
-                versionName = "v1.0.18",
+                versionName = "v1.0.19",
             ),
         )
         assertEquals(
-            "play: [v1.0.18] 默认版本兜底",
+            "play: [v1.0.19] 默认版本兜底",
             AgentFeedbackHelper.formatSubject(
                 summary = "默认版本兜底",
                 versionName = "",
@@ -103,47 +103,47 @@ class AgentFeedbackHelperTest {
         )
         // Blank summary falls back to first non-empty line of details
         assertEquals(
-            "play: [v1.0.18] 第一行详细描述自动提炼为主题",
+            "play: [v1.0.19] 第一行详细描述自动提炼为主题",
             AgentFeedbackHelper.formatSubject(
                 summary = "   ",
-                versionName = "1.0.18",
+                versionName = "1.0.19",
                 detailsFallback = "\n  第一行详细描述自动提炼为主题 \n第二行补充细节",
             ),
         )
         // Both blank falls back to localized default summary
         assertEquals(
-            "play: [v1.0.18] 使用反馈",
+            "play: [v1.0.19] 使用反馈",
             AgentFeedbackHelper.formatSubject(
                 summary = "",
-                versionName = "1.0.18",
+                versionName = "1.0.19",
                 detailsFallback = "   ",
                 language = ResolvedLanguage.ZH,
             ),
         )
         assertEquals(
-            "play: [v1.0.18] App Feedback",
+            "play: [v1.0.19] App Feedback",
             AgentFeedbackHelper.formatSubject(
                 summary = "",
-                versionName = "1.0.18",
+                versionName = "1.0.19",
                 detailsFallback = "   ",
                 language = ResolvedLanguage.EN,
             ),
         )
         assertEquals(
-            "play: [v1.0.18] フィードバック",
+            "play: [v1.0.19] フィードバック",
             AgentFeedbackHelper.formatSubject(
                 summary = "",
-                versionName = "1.0.18",
+                versionName = "1.0.19",
                 detailsFallback = "   ",
                 language = ResolvedLanguage.JA,
             ),
         )
         // Overly long summary is truncated safely
         val longSummary = "A".repeat(200)
-        val truncatedSubject = AgentFeedbackHelper.formatSubject(longSummary, "1.0.18")
-        assertTrue(truncatedSubject.startsWith("play: [v1.0.18] "))
+        val truncatedSubject = AgentFeedbackHelper.formatSubject(longSummary, "1.0.19")
+        assertTrue(truncatedSubject.startsWith("play: [v1.0.19] "))
         assertTrue(truncatedSubject.endsWith("…"))
-        assertTrue(truncatedSubject.length <= "play: [v1.0.18] ".length + AgentFeedbackHelper.MAX_SUMMARY_LENGTH)
+        assertTrue(truncatedSubject.length <= "play: [v1.0.19] ".length + AgentFeedbackHelper.MAX_SUMMARY_LENGTH)
     }
 
     @Test
@@ -288,8 +288,8 @@ class AgentFeedbackHelperTest {
         assertFalse(full.hasAttachment)
 
         // Blank versionName falls back to the current release tag
-        assertEquals("v1.0.18", AgentFeedbackHelper.normalizeVersionTag(""))
-        assertEquals("v1.0.18", AgentFeedbackHelper.normalizeVersionTag(null))
+        assertEquals("v1.0.19", AgentFeedbackHelper.normalizeVersionTag(""))
+        assertEquals("v1.0.19", AgentFeedbackHelper.normalizeVersionTag(null))
 
         // 问题描述 only -> first line becomes subject
         val detailsOnly = AgentFeedbackHelper.buildPayload(
@@ -374,6 +374,8 @@ class AgentFeedbackHelperTest {
         assertTrue(settings.contains("label = { Text(s.feedbackTitleLabel) }"))
         assertTrue(settings.contains("label = { Text(s.feedbackDetailsLabel) }"))
         assertTrue(settings.contains("else -> s.feedbackAddImage"))
+        assertTrue(settings.contains("s.feedbackIncludeLogsTitle"))
+        assertTrue(settings.contains("var includeRecentLogs by remember { mutableStateOf(true) }"))
         assertTrue(settings.contains("AgentFeedbackHelper.canSendFeedback("))
         // Verify localized label parity in AppStrings
         assertEquals("发送反馈", AppStrings.ZH.feedbackSendButton)

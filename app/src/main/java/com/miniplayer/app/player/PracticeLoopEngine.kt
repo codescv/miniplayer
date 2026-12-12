@@ -1,5 +1,6 @@
 package com.miniplayer.app.player
 
+import com.miniplayer.app.core.diag.AppDiagLog
 import com.miniplayer.app.core.model.BeatGrid
 import com.miniplayer.app.core.model.BeatGridConfidence
 import com.miniplayer.app.core.model.BeatGridSource
@@ -173,6 +174,7 @@ class PracticeLoopEngine(
 
     fun setPracticeModeActive(active: Boolean) {
         if (_isPracticeModeActive.value == active) return
+        AppDiagLog.log(AppDiagLog.TAG_PRACTICE, "mode active=$active")
         metronome.cancel()
         _isPracticeModeActive.value = active
         if (!active) {
@@ -314,6 +316,10 @@ class PracticeLoopEngine(
         val current = _practiceState.value
         if (current.activeAMs == null || current.activeBMs == null) return
         val nextEnabled = !current.loopEnabled
+        AppDiagLog.log(
+            AppDiagLog.TAG_PRACTICE,
+            "abLoop enabled=$nextEnabled a=${current.activeAMs} b=${current.activeBMs}",
+        )
         metronome.cancel()
         _speedTrainer.update { it.copy(currentLoopInStep = 0) }
         updatePracticeState { it.copy(loopEnabled = nextEnabled) }
@@ -424,6 +430,7 @@ class PracticeLoopEngine(
         }
         updatePracticeState { it.copy(practiceSpeed = clamped) }
         syncSonicParameters()
+        AppDiagLog.log(AppDiagLog.TAG_PRACTICE, "speed=$clamped manual=$fromManualControl")
     }
 
     fun stepPracticeSpeed(delta: Float) {
@@ -435,6 +442,7 @@ class PracticeLoopEngine(
         val ct = cents.coerceIn(-50, 50)
         updatePracticeState { it.copy(pitchSemitones = st, pitchCents = ct) }
         syncSonicParameters()
+        AppDiagLog.log(AppDiagLog.TAG_PRACTICE, "pitch=${st}st/${ct}c")
     }
 
     fun setStemMix(stemMix: StemMixConfig) {

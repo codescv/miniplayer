@@ -15,8 +15,8 @@ import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import com.miniplayer.app.core.feedback.AgentFeedbackPayload
 import com.miniplayer.app.core.feedback.FeedbackEmailTargetResolver
-import com.miniplayer.app.core.feedback.FeedbackSendIntentSpec
 import com.miniplayer.app.core.feedback.FeedbackPreferenceStore
+import com.miniplayer.app.core.feedback.FeedbackSendIntentSpec
 import com.miniplayer.app.core.feedback.ResolvedEmailActivity
 import com.miniplayer.app.core.i18n.AppStrings
 import java.io.File
@@ -122,10 +122,51 @@ object AgentFeedbackLauncher {
         )
     }
 
+    /**
+     * Stages a UTF-8 `.txt` diagnostic log in `cacheDir/feedback/` without disturbing sibling
+     * staged files (such as a user-picked screenshot); purges only stale files >24h old.
+     */
+    fun stageDiagnosticLog(
+        context: Context,
+        fileName: String,
+        content: String,
+    ): StagedFeedbackAttachment {
+        val appContext = context.applicationContext ?: context
+        val safeName = fileName
+            .replace(Regex("[^0-9A-Za-z._-]"), "_")
+            .trim('_')
+            .ifEmpty { "miniplayer-android-diag.txt" }
+        val feedbackDir = File(appContext.cacheDir, "feedback").apply { mkdirs() }
+        purgeStaleAttachments(feedbackDir)
+
+        val destFile = File(feedbackDir, safeName)
+        destFile.writeText(content, Charsets.UTF_8)
+
+        val authority = "${appContext.packageName}.fileprovider"
+        val contentUri = FileProvider.getUriForFile(appContext, authority, destFile)
+        return StagedFeedbackAttachment(
+            file = destFile,
+            contentUri = contentUri,
+            displayName = safeName,
+            mimeType = FeedbackEmailTargetResolver.TEXT_PLAIN_MIME,
+        )
+    }
+
+    /** Convenience single-attachment overload. */
     fun launchFeedbackEmail(
         context: Context,
         payload: AgentFeedbackPayload,
         attachment: StagedFeedbackAttachment? = null,
+    ): Boolean = launchFeedbackEmail(
+        context = context,
+        payload = payload,
+        attachments = listOfNotNull(attachment),
+    )
+
+    fun launchFeedbackEmail(
+        context: Context,
+        payload: AgentFeedbackPayload,
+        attachments: List<StagedFeedbackAttachment>,
     ): Boolean {
         val needNewTask = context !is Activity
         val pm = context.packageManager
@@ -143,7 +184,7 @@ object AgentFeedbackLauncher {
             }
             .distinct()
 
-        if (attachment == null) {
+        if (attachments.isEmpty()) {
             fun buildSendTo(pkg: String?): Intent = Intent(Intent.ACTION_SENDTO).apply {
                 data = Uri.parse(payload.mailtoUri)
                 if (pkg != null) setPackage(pkg)
@@ -163,7 +204,7 @@ object AgentFeedbackLauncher {
             }
 
             val fallbackSend = Intent(Intent.ACTION_SEND).apply {
-                type = "message/rfc822"
+                type = FeedbackEmailTargetResolver.RFC822_MIME
                 putExtra(Intent.EXTRA_EMAIL, arrayOf(payload.recipientEmail))
                 putExtra(Intent.EXTRA_SUBJECT, payload.subject)
                 putExtra(Intent.EXTRA_TEXT, payload.body)
@@ -174,48 +215,60 @@ object AgentFeedbackLauncher {
             return context.tryStart(chooser)
         }
 
-        // v1.0.15: launch the email client's ACTION_SEND compose activity explicitly (no selector) so
-        // Android 15–17 intent-filter enforcement never rejects it and ColorOS/OxygenOS never turns it
-        // into the generic "分享1张图片" share sheet.
+        val uris = attachments.map { it.contentUri }
+        val mimes = attachments.map { it.mimeType }
         val targets = FeedbackEmailTargetResolver.resolveComposeTargets(
             defaultMailto = defaultMailto,
             mailtoActivities = mailtoActivities,
-            attachmentMime = attachment.mimeType,
-        ) { pkg, mime ->
-            val probe = Intent(Intent.ACTION_SEND).apply {
+            attachmentMimes = mimes,
+        ) { pkg, action, mime ->
+            val probe = Intent(action).apply {
                 type = mime
                 setPackage(pkg)
             }
             pm.queryActivitiesSafe(probe, PackageManager.MATCH_DEFAULT_ONLY)
                 .ifEmpty { pm.queryActivitiesSafe(probe, 0) }
         }
+
         for (target in targets) {
             val spec = FeedbackEmailTargetResolver.buildAttachmentSendSpec(
                 payload = payload,
                 target = target,
-                attachmentUri = attachment.contentUri.toString(),
+                attachmentUris = uris.map { it.toString() },
             )
-            runCatching {
-                context.grantUriPermission(
-                    target.packageName,
-                    attachment.contentUri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
+            uris.forEach { uri ->
+                runCatching {
+                    context.grantUriPermission(
+                        target.packageName,
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
             }
-            val intent = spec.toIntent(attachment.contentUri).apply {
+            val intent = spec.toIntent(uris).apply {
                 if (needNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (context.tryStart(intent)) return true
         }
 
-        // Last resort only when no email client exposes a visible ACTION_SEND compose activity.
-        val fallbackSend = Intent(Intent.ACTION_SEND).apply {
-            type = attachment.mimeType.ifBlank { "image/*" }
+        // Fallback chooser when no resolved email package supports the action/MIME.
+        val isMultiple = uris.size >= 2
+        val fallbackSend = Intent(if (isMultiple) Intent.ACTION_SEND_MULTIPLE else Intent.ACTION_SEND).apply {
+            type = if (isMultiple) {
+                FeedbackEmailTargetResolver.commonMimeType(mimes)
+            } else {
+                mimes.first().ifBlank { FeedbackEmailTargetResolver.WILDCARD_MIME }
+            }
             putExtra(Intent.EXTRA_EMAIL, arrayOf(payload.recipientEmail))
             putExtra(Intent.EXTRA_SUBJECT, payload.subject)
             putExtra(Intent.EXTRA_TEXT, payload.body)
-            putExtra(Intent.EXTRA_STREAM, attachment.contentUri)
-            clipData = ClipData.newRawUri(FeedbackEmailTargetResolver.CLIP_LABEL, attachment.contentUri)
+            if (isMultiple) {
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                clipData = buildClipData(FeedbackEmailTargetResolver.CLIP_LABEL_MULTIPLE, uris)
+            } else {
+                putExtra(Intent.EXTRA_STREAM, uris.first())
+                clipData = ClipData.newRawUri(FeedbackEmailTargetResolver.CLIP_LABEL, uris.first())
+            }
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val chooser = Intent.createChooser(fallbackSend, AppStrings.current().feedbackEntryTitle).apply {
@@ -225,7 +278,7 @@ object AgentFeedbackLauncher {
         return context.tryStart(chooser)
     }
 
-    private fun FeedbackSendIntentSpec.toIntent(streamUri: Uri): Intent {
+    private fun FeedbackSendIntentSpec.toIntent(streamUris: List<Uri>): Intent {
         val spec = this
         val intent = Intent(spec.action)
         val explicitClass = spec.className
@@ -238,11 +291,24 @@ object AgentFeedbackLauncher {
         intent.putExtra(Intent.EXTRA_EMAIL, spec.recipients.toTypedArray())
         intent.putExtra(Intent.EXTRA_SUBJECT, spec.subject)
         intent.putExtra(Intent.EXTRA_TEXT, spec.text)
-        intent.putExtra(Intent.EXTRA_STREAM, streamUri)
-        intent.clipData = ClipData.newRawUri(spec.clipLabel, streamUri)
+        if (streamUris.size >= 2) {
+            intent.putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(streamUris))
+            intent.clipData = buildClipData(spec.clipLabel, streamUris)
+        } else if (streamUris.size == 1) {
+            intent.putExtra(Intent.EXTRA_STREAM, streamUris.first())
+            intent.clipData = ClipData.newRawUri(spec.clipLabel, streamUris.first())
+        }
         if (spec.grantReadUriPermission) intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        // spec.hasSelector is always false by contract: never set `selector` on an explicit ACTION_SEND.
+        // spec.hasSelector is always false by contract: never set `selector` on typed SEND/SEND_MULTIPLE.
         return intent
+    }
+
+    private fun buildClipData(label: String, uris: List<Uri>): ClipData {
+        val clip = ClipData.newRawUri(label, uris.first())
+        for (i in 1 until uris.size) {
+            clip.addItem(ClipData.Item(uris[i]))
+        }
+        return clip
     }
 
     private fun Context.tryStart(intent: Intent): Boolean =

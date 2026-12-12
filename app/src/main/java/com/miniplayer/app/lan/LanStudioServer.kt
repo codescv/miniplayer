@@ -1,6 +1,7 @@
 package com.miniplayer.app.lan
 
 import com.miniplayer.app.core.MiniPlayerCoreProvider
+import com.miniplayer.app.core.diag.AppDiagLog
 import com.miniplayer.app.core.i18n.AppStrings
 import com.miniplayer.app.core.i18n.LanWebStrings
 import com.miniplayer.app.core.i18n.ResolvedLanguage
@@ -188,6 +189,7 @@ class LanStudioServer(
         }
         executor = pool
         _events.tryEmit(LanServerEvent.Started(boundPort))
+        AppDiagLog.log(AppDiagLog.TAG_LAN, "server started port=$boundPort pinEnabled=${!sessionPin.isNullOrBlank()}")
 
         pool.execute { acceptLoop(ss, pool) }
     }
@@ -209,6 +211,7 @@ class LanStudioServer(
         executor = null
         boundPort = -1
         _events.tryEmit(LanServerEvent.Stopped)
+        AppDiagLog.log(AppDiagLog.TAG_LAN, "server stopped")
     }
 
     private fun acceptLoop(ss: ServerSocket, pool: ExecutorService) {
@@ -609,6 +612,7 @@ class LanStudioServer(
         }
         val candidatePin = body.str("pin").orEmpty()
         if (!constantTimeEquals(expectedPin, candidatePin)) {
+            AppDiagLog.log(AppDiagLog.TAG_LAN, "auth rejected client=$clientIp reason=invalid_pin")
             throw LanHttpException(401, "Unauthorized", "Invalid PIN code")
         }
         val cookie = "miniplayer_lan_token=${encodeCookieValue(expectedPin)}; Path=/; HttpOnly; SameSite=Strict"

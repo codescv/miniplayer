@@ -21,6 +21,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
+import com.miniplayer.app.core.diag.AppDiagLog
 import com.miniplayer.app.core.model.BeatGrid
 import com.miniplayer.app.core.model.BeatGridSource
 import com.miniplayer.app.core.model.CasualRepeatMode
@@ -320,6 +321,10 @@ class PlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            AppDiagLog.log(
+                AppDiagLog.TAG_PLAYBACK,
+                "error code=${error.errorCodeName} recovery=$consecutiveErrorRecoveryCount msg=${error.message}",
+            )
             if (exoPlayer.mediaItemCount > 0 && consecutiveErrorRecoveryCount < MAX_AUTO_RECOVERY_ATTEMPTS) {
                 consecutiveErrorRecoveryCount++
                 val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -467,6 +472,10 @@ class PlayerController(
         val targetItem = items[safeIdx]
         val savedPracticeState = loadPracticeState(targetItem.itemId)
         val activatePractice = PracticeMath.shouldAutoActivatePracticeMode(context)
+        AppDiagLog.log(
+            AppDiagLog.TAG_PLAYBACK,
+            "load itemId=${targetItem.itemId} isVideo=${targetItem.isVideo} queueSize=${items.size} ctx=$context practice=$activatePractice",
+        )
 
         saveCurrentTrackPosition()
         trackTransitionJob?.cancel()
@@ -555,11 +564,13 @@ class PlayerController(
                 performInternalPause {
                     exoPlayer.pause()
                 }
+                AppDiagLog.log(AppDiagLog.TAG_PLAYBACK, "pause reason=metronome")
             } else if (exoPlayer.isPlaying) {
                 loopEngine.onUserPaused()
                 performInternalPause {
                     exoPlayer.pause()
                 }
+                AppDiagLog.log(AppDiagLog.TAG_PLAYBACK, "pause posMs=${exoPlayer.currentPosition}")
             } else {
                 if (exoPlayer.playbackState == Player.STATE_ENDED) {
                     performInternalSeek {
@@ -568,6 +579,7 @@ class PlayerController(
                 }
                 ensureMediaServiceBound()
                 exoPlayer.play()
+                AppDiagLog.log(AppDiagLog.TAG_PLAYBACK, "play posMs=${exoPlayer.currentPosition}")
             }
             updateSnapshotFromPlayer()
         }

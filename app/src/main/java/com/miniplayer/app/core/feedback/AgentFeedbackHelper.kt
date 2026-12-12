@@ -71,7 +71,7 @@ object AgentFeedbackHelper {
     const val DEFAULT_EMAIL = ""
     const val EMAIL_PLACEHOLDER = "agent@example.com"
     const val PROJECT_ROUTING_PREFIX = "play"
-    const val DEFAULT_VERSION_TAG = "v1.0.18"
+    const val DEFAULT_VERSION_TAG = "v1.0.19"
     const val MAX_SUMMARY_LENGTH = 120
     private const val FALLBACK_SUMMARY_LENGTH = 60
 

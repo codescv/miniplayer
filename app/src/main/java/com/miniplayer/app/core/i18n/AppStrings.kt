@@ -390,6 +390,9 @@ interface AppStrings {
     val feedbackRetryFallback: String
     val feedbackIncludeDiagnosticsTitle: String
     val feedbackIncludeDiagnosticsSubtitle: String
+    val feedbackIncludeLogsTitle: String
+    val feedbackIncludeLogsSubtitle: String
+    val feedbackSending: String
     val feedbackHintMissingEmail: String
     val feedbackHintMissingContent: String
     val feedbackEmailRequiredErrorTpl: String
@@ -971,6 +974,9 @@ interface AppStrings {
             override val feedbackRetryFallback = "请重试"
             override val feedbackIncludeDiagnosticsTitle = "附带版本与播放/练习状态信息"
             override val feedbackIncludeDiagnosticsSubtitle = "仅包含版本号、速度、变调与循环时间点，不包含本地目录路径"
+            override val feedbackIncludeLogsTitle = "附带最近约 10 分钟诊断日志"
+            override val feedbackIncludeLogsSubtitle = "自动附带近期运行事件、系统日志与崩溃信息（敏感信息已脱敏）"
+            override val feedbackSending = "正在准备反馈…"
             override val feedbackHintMissingEmail = "请先填写 Agent 反馈邮箱"
             override val feedbackHintMissingContent = "请至少填写标题、问题描述或增加图片中的一项"
             override val feedbackEmailRequiredErrorTpl = "请先填写有效的 Agent 反馈邮箱，例如 {0}"
@@ -1459,6 +1465,9 @@ interface AppStrings {
             override val feedbackRetryFallback = "Please try again"
             override val feedbackIncludeDiagnosticsTitle = "Include app version & playback/practice diagnostics"
             override val feedbackIncludeDiagnosticsSubtitle = "Includes version, speed, pitch, and loop points only — no local file paths"
+            override val feedbackIncludeLogsTitle = "Attach recent ~10 min diagnostic logs"
+            override val feedbackIncludeLogsSubtitle = "Includes recent app events, system log, and crash info (secrets redacted)"
+            override val feedbackSending = "Preparing feedback…"
             override val feedbackHintMissingEmail = "Enter an Agent feedback email first"
             override val feedbackHintMissingContent = "Fill in at least one of Title, Description, or Image"
             override val feedbackEmailRequiredErrorTpl = "Please enter a valid Agent feedback email, e.g. {0}"
@@ -1947,6 +1956,9 @@ interface AppStrings {
             override val feedbackRetryFallback = "もう一度お試しください"
             override val feedbackIncludeDiagnosticsTitle = "バージョンと再生・練習状態の診断情報を添付"
             override val feedbackIncludeDiagnosticsSubtitle = "バージョン・速度・ピッチ・ループ位置のみを含み、ローカルパスは含みません"
+            override val feedbackIncludeLogsTitle = "直近約10分間の診断ログを添付"
+            override val feedbackIncludeLogsSubtitle = "最近のアプリ動作・システムログ・クラッシュ情報を含みます（機密情報は自動マスク）"
+            override val feedbackSending = "送信準備中…"
             override val feedbackHintMissingEmail = "先に Agent フィードバック先メールを入力してください"
             override val feedbackHintMissingContent = "件名・詳細内容・画像のいずれか1つ以上を入力してください"
             override val feedbackEmailRequiredErrorTpl = "有効な Agent フィードバック先メールを入力してください（例：{0}）"
