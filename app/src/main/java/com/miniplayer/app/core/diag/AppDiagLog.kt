@@ -308,13 +308,12 @@ class AppDiagLog(
             val cleanTag = tag.trim().uppercase(Locale.US)
                 .filter { it in 'A'..'Z' || it in '0'..'9' || it == '_' || it == '-' }
                 .ifEmpty { TAG_APP }
-            // Redact BEFORE truncating so truncation can never bisect a secret token.
-            var msg = DiagnosticLogRedactor.redact(
-                message
-                    .replace("\r\n", "\\n")
-                    .replace("\n", "\\n")
-                    .replace("\r", "\\n"),
-            )
+            // Redact raw message BEFORE collapsing newlines or truncating so line-start anchors
+            // match after real newlines and truncation can never bisect a secret token.
+            var msg = DiagnosticLogRedactor.redact(message)
+                .replace("\r\n", "\\n")
+                .replace("\n", "\\n")
+                .replace("\r", "\\n")
             if (msg.length > MAX_MESSAGE_CHARS) {
                 var cut = MAX_MESSAGE_CHARS
                 if (Character.isHighSurrogate(msg[cut - 1])) cut--

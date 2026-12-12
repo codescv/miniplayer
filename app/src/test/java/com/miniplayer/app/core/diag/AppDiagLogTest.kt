@@ -31,6 +31,18 @@ class AppDiagLogTest {
         val truncated = AppDiagLog.formatLine(baseMs, ZoneOffset.UTC, "APP", straddle)
         assertFalse(truncated.contains("TopSecret"))
         assertTrue(truncated.contains("…(+"))
+
+        // Multi-line secrets at start of subsequent lines must be redacted before newline escaping.
+        val syntheticKey = "AI" + "za" + "SyFormatLineTestKey0123456789abcdef"
+        val multi = "err\npassword=nlPw\nBearer abcdefghijkl\nBasic dXNlcjpwYXNz\ntoken=nlTok12345\nhttps://u:pw@dav.example.org\n$syntheticKey"
+        val formattedMulti = AppDiagLog.formatLine(baseMs, ZoneOffset.UTC, "APP", multi)
+        assertFalse(formattedMulti.contains("nlPw"))
+        assertFalse(formattedMulti.contains("abcdefghijkl"))
+        assertFalse(formattedMulti.contains("dXNlcjpwYXNz"))
+        assertFalse(formattedMulti.contains("nlTok12345"))
+        assertFalse(formattedMulti.contains(":pw@"))
+        assertFalse(formattedMulti.contains(syntheticKey))
+        assertTrue(formattedMulti.contains("password=<redacted>\\nBearer <redacted>\\nBasic <redacted>\\ntoken=nlTo…\\nhttps://u:<redacted>@dav.example.org\\n<redacted>"))
     }
 
     @Test
