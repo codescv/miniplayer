@@ -552,7 +552,12 @@ data class ToneIOSettings(
     val backingMixLevel: Float = 0.85f, // 0.0 .. 1.5
     val allowSpeakerOverride: Boolean = false,
     val inputPreset: AndroidInputPreset = AndroidInputPreset.AUTO,
+    val ioMigrationVersion: Int = 0,
 ) {
+    companion object {
+        const val CURRENT_IO_MIGRATION_VERSION = 2
+    }
+
     fun withInterfacePreset(preset: AudioInterfacePreset): ToneIOSettings =
         if (preset == AudioInterfacePreset.CUSTOM) {
             copy(interfacePreset = preset)
@@ -647,6 +652,7 @@ data class GuitarTelemetryState(
     val inputPeakDb: Float = AudioMeterMath.SILENCE_DB,
     val rawInputPeakDb: Float = AudioMeterMath.SILENCE_DB,
     val inputClipped: Boolean = false,
+    val halPreClipActive: Boolean = false,
     val outputLevel: Float = 0f,
     val outputPeakDb: Float = AudioMeterMath.SILENCE_DB,
     val limiterActive: Boolean = false,
@@ -663,6 +669,7 @@ data class GuitarTelemetryState(
         limiterActive: Boolean,
         recordedDISeconds: Float,
         rawInputPeak: Float = inputPeak,
+        halPreClipActive: Boolean = this.halPreClipActive,
     ): GuitarTelemetryState {
         val nextInDb = AudioMeterMath.decayedDb(inputPeakDb, inputPeak)
         val resolvedInDb = if (
@@ -719,6 +726,7 @@ data class GuitarTelemetryState(
             inputPeakDb = resolvedInDb,
             rawInputPeakDb = resolvedRawInDb,
             inputClipped = inputClipped,
+            halPreClipActive = halPreClipActive,
             outputLevel = resolvedOut,
             outputPeakDb = resolvedOutDb,
             limiterActive = limiterActive,
@@ -747,11 +755,13 @@ data class GuitarTelemetryState(
         rawInputPeakDb = AudioMeterMath.SILENCE_DB,
         outputLevel = 0f,
         outputPeakDb = AudioMeterMath.SILENCE_DB,
+        halPreClipActive = false,
         tunerValid = false,
     )
 
     fun clearClipLatches(): GuitarTelemetryState = copy(
         inputClipped = false,
+        halPreClipActive = false,
         limiterActive = false,
     )
 }

@@ -13,6 +13,7 @@ class NativeAmpBridge(sampleRate: Double = 48_000.0, maxBlockSize: Int = 1024) :
         // Bitmask flags for startAudioStream(..., inputFlags) (mirrors AndroidAudioEngine::kInputFlag*)
         const val INPUT_FLAG_PREFER_HIGH_RES = 1 shl 0
         const val INPUT_FLAG_UNPROCESSED_UNSUPPORTED = 1 shl 1
+        const val INPUT_FLAG_USB_DEVICE = 1 shl 2
 
         // Bool indices [0..14]
         const val B_MONITOR_ENABLED = 0
@@ -477,6 +478,10 @@ data class NativeAudioStatus(
     val inputHardwareFormat: Int = 0,
     val adpfActive: Boolean = false,
     val inputSessionId: Int = 0,
+    val inputMMapUsed: Boolean = false,
+    val outputMMapUsed: Boolean = false,
+    val measuredInputLatencyMs: Double = 0.0,
+    val measuredOutputLatencyMs: Double = 0.0,
 ) {
     val inputFormatLabel: String
         get() = formatLabel(inputFormatActual)
@@ -534,6 +539,10 @@ data class NativeAudioStatus(
             inputHardwareFormat = 0,
             adpfActive = false,
             inputSessionId = 0,
+            inputMMapUsed = false,
+            outputMMapUsed = false,
+            measuredInputLatencyMs = 0.0,
+            measuredOutputLatencyMs = 0.0,
         )
     }
 }

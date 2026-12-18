@@ -1982,8 +1982,12 @@ void AmpSignalChain::processStereo(const float* inL, const float* inR,
     impl_->inRms.store(std::sqrt(sumSqIn / static_cast<float>(n)),
                        std::memory_order_relaxed);
     // Flag both hard digital clipping and upstream OS/HAL soft-limiters that
-    // clamp peaks right below 0 dBFS (~0.95..0.989, -0.45..-0.09 dBFS).
-    if (peakIn >= 0.95f) impl_->inClip.store(true, std::memory_order_relaxed);
+    // clamp peaks right below 0 dBFS (~0.935..0.989, -0.58..-0.09 dBFS),
+    // including pre-trim live input clipping that in-app attenuation cannot undo.
+    if (peakIn >= 0.95f ||
+        (p.auditionSource == AuditionSource::LiveInput && rawLivePeak >= 0.935f)) {
+      impl_->inClip.store(true, std::memory_order_relaxed);
+    }
 
     // 2. Noise Gate (with 6 dB hysteresis)
     if (p.gateEnabled) {

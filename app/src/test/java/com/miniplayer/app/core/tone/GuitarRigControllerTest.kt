@@ -323,7 +323,9 @@ class GuitarRigControllerTest {
         controller.setLiveMonitor(true)
         assertEquals(0, fakeEngine.lastRequestedInputPreset)
         assertEquals(
-            NativeAmpBridge.INPUT_FLAG_PREFER_HIGH_RES or NativeAmpBridge.INPUT_FLAG_UNPROCESSED_UNSUPPORTED,
+            NativeAmpBridge.INPUT_FLAG_PREFER_HIGH_RES or
+                NativeAmpBridge.INPUT_FLAG_UNPROCESSED_UNSUPPORTED or
+                NativeAmpBridge.INPUT_FLAG_USB_DEVICE,
             fakeEngine.lastInputFlags,
         )
 
@@ -366,7 +368,7 @@ class GuitarRigControllerTest {
 
         // Verify computeInputFlags edge cases & AndroidInputEffectGuard formatting helpers
         assertEquals(
-            NativeAmpBridge.INPUT_FLAG_PREFER_HIGH_RES,
+            NativeAmpBridge.INPUT_FLAG_PREFER_HIGH_RES or NativeAmpBridge.INPUT_FLAG_USB_DEVICE,
             GuitarRigController.computeInputFlags(
                 AudioRouteSummary(isUSBInterface = true, inputSupportsHighResPcm = false, inputEncodingsSummary = "", unprocessedInputSupported = true),
             ),
@@ -382,6 +384,93 @@ class GuitarRigControllerTest {
         assertEquals("I24", AndroidInputEffectGuard.encodingLabel(21))
         assertEquals("I32", AndroidInputEffectGuard.encodingLabel(22))
         assertEquals("none", AndroidInputEffectGuard.formatDescriptors(null))
+    }
+
+    @Test
+    fun v145IoMigrationResetsLegacyUnprocessedWorkaroundOnce() {
+        val dir = Files.createTempDirectory("miniplayer-io-mig").toFile()
+        try {
+            val storeFile = File(dir, "tone_store.json")
+            // Simulate a v1.4.4 snapshot (no ioMigrationVersion) with UNPROCESSED + -30 dB pad
+            storeFile.writeText(
+                """
+                {
+                  "version": 6,
+                  "ioSettings": {
+                    "inputPreset": "unprocessed",
+                    "inputGainDb": -30.0,
+                    "bufferFrames": 64
+                  }
+                }
+                """.trimIndent(),
+            )
+            val store1 = TonePresetStore(storeFile, File(dir, "cache"))
+            store1.flush()
+            assertEquals(AndroidInputPreset.AUTO, store1.ioSettings.inputPreset)
+            assertEquals(0f, store1.ioSettings.inputGainDb, 1e-4f)
+            assertEquals(ToneIOSettings.CURRENT_IO_MIGRATION_VERSION, store1.ioSettings.ioMigrationVersion)
+
+            // Subsequent explicit user override must survive reload (one-time migration only)
+            store1.updateIOSettings { it.copy(inputPreset = AndroidInputPreset.UNPROCESSED, inputGainDb = -24f) }
+            store1.flush()
+            val store2 = TonePresetStore(storeFile, File(dir, "cache"))
+            assertEquals(AndroidInputPreset.UNPROCESSED, store2.ioSettings.inputPreset)
+            assertEquals(-24f, store2.ioSettings.inputGainDb, 1e-4f)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun halPreClipDetectionAndSwitchToCleanUsbInput() {
+        fakeFgs.permissionGranted = true
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "USB-Audio - RODE AI-1",
+            outputName = "USB-Audio - RODE AI-1",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            inputDeviceId = 1181,
+            outputDeviceId = 1170,
+            inputChannelCount = 1,
+            inputSupportsHighResPcm = true,
+            unprocessedInputSupported = true,
+            inputEncodingsSummary = "F32,I24",
+        )
+        controller.isMeterUIVisible = true
+        controller.updateIOSettings {
+            it.copy(inputPreset = AndroidInputPreset.UNPROCESSED, inputGainDb = -30f)
+        }
+        controller.setLiveMonitor(true)
+        assertTrue(
+            "USB flag must be passed to native startAudioStream",
+            (fakeEngine.lastInputFlags and NativeAmpBridge.INPUT_FLAG_USB_DEVICE) != 0,
+        )
+
+        // Two consecutive HAL-clamped polls (rawPk=0.946, rawRms=0.50) latch halPreClipActive
+        fakeEngine.metersToReturn = NativeAmpMeters(
+            inputPeakLinear = 0.03f,
+            inputRmsLinear = 0.015f,
+            inputClipped = true,
+            outputPeakLinear = 0.25f,
+            outputRmsLinear = 0.1f,
+            limiterActive = false,
+            recordedDISeconds = 0f,
+            isRecordingDI = false,
+            rawInputPeakLinear = 0.946f,
+            rawInputRmsLinear = 0.50f,
+        )
+        controller.pollMetersOnce()
+        assertFalse(controller.telemetry.value.halPreClipActive)
+        controller.pollMetersOnce()
+        assertTrue(controller.telemetry.value.halPreClipActive)
+
+        // One-tap recovery switches to GENERIC, resets -30 dB pad to 0 dB, and clears latches
+        controller.switchToCleanUsbInput()
+        assertEquals(AndroidInputPreset.GENERIC, controller.uiState.value.ioSettings.inputPreset)
+        assertEquals(0f, controller.uiState.value.ioSettings.inputGainDb, 1e-4f)
+        assertFalse(controller.telemetry.value.halPreClipActive)
+        assertEquals(AndroidInputPreset.GENERIC.aaudioValue, fakeEngine.lastRequestedInputPreset)
     }
 
     // MARK: - Fakes
@@ -402,6 +491,7 @@ class GuitarRigControllerTest {
         var lastInts = IntArray(NativeAmpBridge.INT_COUNT)
         var lastFloats = FloatArray(NativeAmpBridge.FLOAT_COUNT)
         var telemetryToDrain = NativeAmpRenderTelemetry.empty()
+        var metersToReturn = NativeAmpMeters.empty()
 
         override fun prepare(sampleRate: Double, maxBlockSize: Int) {}
         override fun reset() {}
@@ -498,7 +588,7 @@ class GuitarRigControllerTest {
         override fun clearSpaceTails() {}
         override fun collectGarbage() {}
         override fun clearRecordedDI() {}
-        override fun readMeters(resetClip: Boolean): NativeAmpMeters = NativeAmpMeters.empty()
+        override fun readMeters(resetClip: Boolean): NativeAmpMeters = metersToReturn
         override fun computeTunerReading(): NativeTunerReading = NativeTunerReading.empty()
         override fun drainRenderTelemetry(): NativeAmpRenderTelemetry {
             val out = telemetryToDrain

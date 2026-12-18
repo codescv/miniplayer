@@ -5,13 +5,12 @@
 
 #include <atomic>
 #include <cstdint>
-#include <memory>
 #include <mutex>
 #include <string>
 
 #include "AmpSignalChain.h"
+#include "FullDuplexPull.h"
 #include "PcmInputConvert.h"
-#include "StereoSpscRingBuffer.h"
 
 struct APerformanceHintSession;
 
@@ -44,26 +43,37 @@ struct AndroidAudioStatus {
   int32_t inputHardwareFormat = 0;
   bool adpfActive = false;
   int32_t inputSessionId = 0;
+  bool inputMMapUsed = false;
+  bool outputMMapUsed = false;
+  double measuredInputLatencyMs = 0.0;
+  double measuredOutputLatencyMs = 0.0;
 };
 
 /// Direct NDK AAudio host for `AmpSignalChain`:
-///   * Live full-duplex: SHARED + LOW_LATENCY output (opened FIRST at the
-///     device-native rate) + input locked to that rate (hardware-native
-///     EXCLUSIVE MMAP first across FLOAT/I32/I24/I16 -> SHARED fallback,
-///     honoring requested preset or UNPROCESSED -> GENERIC -> VOICE_PERFORMANCE
-///     -> VOICE_RECOGNITION -> default ladder, exact device ID verification)
-///     bridged by a lock-free SPSC ring.
+///   * Live full-duplex (Oboe `FullDuplexStream` pattern): SHARED + LOW_LATENCY
+///     output (opened FIRST at device-native rate with `AAUDIO_SESSION_ID_NONE`
+///     so MMAP SHARED is permitted, plus adaptive XRun LatencyTuner) driving
+///     non-blocking `AAudioStream_read(..., 0)` from the input stream directly
+///     inside `outputCallback` (eliminating intermediate SPSC ring latency and
+///     second RT thread hops).
+///   * Input negotiation prefers MMAP EXCLUSIVE -> MMAP SHARED -> high-res
+///     24/32-bit -> FastCapture SHARED, always with `AAUDIO_SESSION_ID_NONE` so
+///     Android never disqualifies MMAP, and defaults USB interfaces to `GENERIC`
+///     first in Auto mode to bypass OEM MEMS-gain / -0.5 dBFS soft-limiter
+///     `UNPROCESSED` HAL profiles.
 ///   * ADPF (`APerformanceHintSession`, API 33+) bound to the output RT thread
-///     so DVFS keeps the audio callback on a high-clock core under dual-NAM
-///     loads.
+///     with an aggressive 35% burst target (0.6-1.4 ms) so DVFS keeps ample
+///     headroom under dual-NAM loads.
 ///   * Offline DI audition: output-only stream (no mic permission needed).
 /// RT callbacks are strictly allocation-free and lock-free and process in
 /// chunks of at most `kMaxDspBlockFrames`.
 class AndroidAudioEngine {
  public:
   static constexpr int32_t kMaxDspBlockFrames = 1024;
+  static constexpr int32_t kMaxInputChannels = 16;
   static constexpr int32_t kInputFlagPreferHighRes = 1 << 0;
   static constexpr int32_t kInputFlagUnprocessedUnsupported = 1 << 1;
+  static constexpr int32_t kInputFlagUsbDevice = 1 << 2;
 
   explicit AndroidAudioEngine(AmpSignalChain* chain);
   ~AndroidAudioEngine();
@@ -104,18 +114,14 @@ class AndroidAudioEngine {
                                                       void* userData,
                                                       void* audioData,
                                                       int32_t numFrames);
-  static aaudio_data_callback_result_t inputCallback(AAudioStream* stream,
-                                                     void* userData,
-                                                     void* audioData,
-                                                     int32_t numFrames);
   static void errorCallback(AAudioStream* stream, void* userData,
                             aaudio_result_t error);
 
   aaudio_data_callback_result_t onOutput(float* out, int32_t numFrames);
-  aaudio_data_callback_result_t onInput(const void* in, int32_t numFrames);
 
   aaudio_result_t openOutput(int32_t deviceId, int32_t bufferFrames);
   aaudio_result_t openInput(int32_t deviceId, int32_t sampleRate,
+                            int32_t outCapacityFrames,
                             int32_t requestedChannels,
                             int32_t requestedPreset, int32_t inputFlags);
   void closeStreamsLocked();
@@ -134,6 +140,7 @@ class AndroidAudioEngine {
   bool liveInput_ = false;
   int32_t sampleRate_ = 0;
   int32_t outChannels_ = 2;
+  int32_t outBurst_ = 192;
   int32_t inChannels_ = 0;
   int32_t inputPresetActual_ = 0;
   int32_t inputDeviceIdActual_ = 0;
@@ -141,7 +148,16 @@ class AndroidAudioEngine {
   int32_t inputFormatActual_ = 0;
   int32_t inputHardwareFormat_ = 0;
   int32_t inputSessionId_ = 0;
+  bool inputMMapUsed_ = false;
+  bool outputMMapUsed_ = false;
   std::string lastErrorMessage_;
+
+  // Output LatencyTuner state (output-thread owned while running).
+  bool outLatencyTunerEnabled_ = false;
+  int32_t outBufferFramesTarget_ = 0;
+  int32_t outMaxTuneFrames_ = 0;
+  int32_t outTunerIdleCountdown_ = 0;
+  int32_t lastOutXRuns_ = 0;
 
   // ADPF session (created on first outputCallback, closed in closeStreamsLocked
   // strictly AFTER outStream_ is closed).
@@ -150,17 +166,14 @@ class AndroidAudioEngine {
   std::atomic<bool> adpfAttempted_{false};
   std::atomic<bool> adpfActive_{false};
 
-  // Output-thread-owned state.
+  // Output-thread-owned state (zero RT allocations).
   uint64_t lastCallbackNs_ = 0;
+  FullDuplexPullPolicy duplexPull_;
+  alignas(64) uint8_t rawInBytes_[kMaxDspBlockFrames * kMaxInputChannels * 4] = {};
   alignas(64) float outInL_[kMaxDspBlockFrames] = {};
   float outInR_[kMaxDspBlockFrames] = {};
   float outL_[kMaxDspBlockFrames] = {};
   float outR_[kMaxDspBlockFrames] = {};
-  // Input-thread-owned state.
-  alignas(64) float inL_[kMaxDspBlockFrames] = {};
-  float inR_[kMaxDspBlockFrames] = {};
-
-  std::unique_ptr<StereoSpscRingBuffer> ring_;
 };
 
 }  // namespace miniplayer::amp

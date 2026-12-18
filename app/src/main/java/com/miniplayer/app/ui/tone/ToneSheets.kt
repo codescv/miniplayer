@@ -1197,7 +1197,11 @@ fun AudioRouteCalibrationSheet(
 
                     // Real-Time AAudio Telemetry Readout
                     val perfModeStr = if (nativeStatus.outputLowLatency) "LOW_LATENCY" else "STANDARD"
-                    val sharingStr = if (nativeStatus.inputSharingExclusive) "EXCL/SH" else "SHARED"
+                    val sharingStr = when {
+                        nativeStatus.inputSharingExclusive -> "EXCL/SH"
+                        nativeStatus.inputMMapUsed || nativeStatus.outputMMapUsed -> "MMAP/SH"
+                        else -> "SHARED"
+                    }
                     Text(
                         text = "${s.toneIoPerfHeader}: " + s.fmt(
                             s.toneIoPerfSummaryTpl,

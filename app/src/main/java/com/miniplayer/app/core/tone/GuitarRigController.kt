@@ -150,8 +150,13 @@ class GuitarRigController(
     @Volatile private var activeStreamInputDeviceId: Int = 0
     @Volatile private var activeStreamOutputDeviceId: Int = 0
     @Volatile private var activeStreamInputPreset: Int = 0
+    @Volatile private var activeStreamInputPresetActual: Int = 0
     @Volatile private var activeStreamInputSessionId: Int = 0
     private val streamOpGen = AtomicLong(0L)
+    @Volatile private var streamRebuildPending: Boolean = false
+    private var consecutiveHalClipPolls: Int = 0
+    private var halAutoFallbackTriggered: Boolean = false
+    private var statusRefreshInFlight: Boolean = false
     @Volatile private var lastInputEffectsSummary: String = ""
     @Volatile private var lastRecordingConfigSummary: String = ""
     @Volatile private var diagWindowRawInPeak: Float = 0f
@@ -225,6 +230,7 @@ class GuitarRigController(
             if (!needsLiveInput && s.auditionMode != ToneAuditionMode.LIVE_INPUT) {
                 stopMeterLoop()
                 streamOpGen.incrementAndGet()
+                streamRebuildPending = false
                 scope.launch(audioControlDispatcher) {
                     inputEffectGuard.release()
                     ampEngine.stopAudioStream()
@@ -1269,7 +1275,28 @@ class GuitarRigController(
 
     fun clearInputClipLatch() {
         ampEngine.readMeters(resetClip = true)
+        consecutiveHalClipPolls = 0
         _telemetry.update { it.clearClipLatches() }
+    }
+
+    /**
+     * One-tap recovery when an Android USB HAL applies MEMS mic boost / -0.5 dBFS soft-limiting
+     * under `UNPROCESSED`: switches to clean `GENERIC`, resets extreme negative workaround pads
+     * back to 0 dB, and clears clip latches.
+     */
+    fun switchToCleanUsbInput() {
+        consecutiveHalClipPolls = 0
+        val alreadyGeneric = _uiState.value.ioSettings.inputPreset == AndroidInputPreset.GENERIC
+        if (!alreadyGeneric) {
+            streamRebuildPending = true
+        }
+        updateIOSettings { cur ->
+            cur.copy(
+                inputPreset = AndroidInputPreset.GENERIC,
+                inputGainDb = if (cur.inputGainDb <= -6f) 0f else cur.inputGainDb,
+            )
+        }
+        clearInputClipLatch()
     }
 
     // MARK: - AAudio Stream Engagement & Disconnect / Reroute State Machine (§2.4)
@@ -1317,6 +1344,7 @@ class GuitarRigController(
         }
 
         val opGen = streamOpGen.incrementAndGet()
+        streamRebuildPending = true
         lastRecordingConfigSummary = ""
         val (status, fxSummary) = withContext(audioControlDispatcher) {
             inputEffectGuard.release()
@@ -1349,7 +1377,7 @@ class GuitarRigController(
             val fx = if (started.inputSessionId > 0) {
                 inputEffectGuard.attachAndDisable(started.inputSessionId)
             } else {
-                "sid=0(excl=${if (started.inputSharingExclusive) 1 else 0})"
+                "sid=0(mmap=${if (started.inputMMapUsed) 1 else 0},excl=${if (started.inputSharingExclusive) 1 else 0})"
             }
             started to fx
         }
@@ -1357,20 +1385,27 @@ class GuitarRigController(
         if (streamOpGen.get() != opGen) {
             return
         }
+        streamRebuildPending = false
 
         if (status.running) {
             activeStreamLiveInput = true
             activeStreamInputDeviceId = route.inputDeviceId
             activeStreamOutputDeviceId = route.outputDeviceId
             activeStreamInputPreset = reqInPreset
+            activeStreamInputPresetActual = status.inputPresetActual
             activeStreamInputSessionId = status.inputSessionId
+            consecutiveHalClipPolls = 0
+            halAutoFallbackTriggered = false
+            clearInputClipLatch()
             lastInputEffectsSummary = fxSummary
             AppDiagLog.log(
                 AppDiagLog.TAG_GUITAR,
                 "inputSession dev=${status.inputDeviceIdActual}(req=${route.inputDeviceId}) " +
                     "sharing=${if (status.inputSharingExclusive) "EXCL" else "SHARED"} " +
+                    "mmap=in:${if (status.inputMMapUsed) 1 else 0},out:${if (status.outputMMapUsed) 1 else 0} " +
                     "preset=${status.inputPresetLabel}(req=${_uiState.value.ioSettings.inputPreset.wireName}) " +
                     "fmt=${status.inputFormatLabel}(hw=${status.inputHardwareFormatLabel}) " +
+                    "buf=in:${status.inputBufferFrames},out:${status.outputBufferFrames} " +
                     "enc=[${route.inputEncodingsSummary.ifEmpty { "unknown" }}] " +
                     "unprocProp=${route.unprocessedInputSupported} flags=$inputFlags fx=($fxSummary)",
             )
@@ -1472,6 +1507,7 @@ class GuitarRigController(
         }
         stopMeterLoop()
         streamOpGen.incrementAndGet()
+        streamRebuildPending = false
         scope.launch(audioControlDispatcher) {
             inputEffectGuard.release()
             ampEngine.stopAudioStream()
@@ -1562,6 +1598,7 @@ class GuitarRigController(
         // Teardown immediately on audioControlDispatcher when stream was running
         if (activeStreamLiveInput != null || disconnected) {
             streamOpGen.incrementAndGet()
+            streamRebuildPending = false
             scope.launch(audioControlDispatcher) {
                 inputEffectGuard.release()
                 ampEngine.stopAudioStream()
@@ -1821,15 +1858,43 @@ class GuitarRigController(
         if (m.outputPeakLinear > diagWindowOutPeak) diagWindowOutPeak = m.outputPeakLinear
         if (m.inputClipped) diagWindowInClip = true
         if (m.limiterActive) diagWindowLimHit = true
-        if (shouldPublishUI) {
+
+        // Detect pre-app OS/HAL brickwall limiting (crushed crest factor pinned at >= -0.58 dBFS).
+        var halPreClipLatched = _telemetry.value.halPreClipActive
+        var triggeredAutoFallback = false
+        if (activeStreamLiveInput == true && !streamRebuildPending && s.routeSummary.isUSBInterface) {
+            if (m.rawInputPeakLinear >= 0.935f && m.rawInputRmsLinear >= 0.20f) {
+                consecutiveHalClipPolls++
+                if (consecutiveHalClipPolls >= 2) {
+                    halPreClipLatched = true
+                    if (activeStreamInputPresetActual == AndroidInputPreset.UNPROCESSED.aaudioValue &&
+                        s.ioSettings.inputPreset == AndroidInputPreset.AUTO &&
+                        !halAutoFallbackTriggered
+                    ) {
+                        halAutoFallbackTriggered = true
+                        halPreClipLatched = false
+                        triggeredAutoFallback = true
+                        AppDiagLog.log(
+                            AppDiagLog.TAG_GUITAR,
+                            "halPreClip autoFallback UNPROC->GENERIC rawPk=${String.format(Locale.US, "%.3f", m.rawInputPeakLinear)}",
+                        )
+                        switchToCleanUsbInput()
+                    }
+                }
+            } else if (m.rawInputPeakLinear in 0.05f..0.85f) {
+                consecutiveHalClipPolls = 0
+            }
+        }
+        if (shouldPublishUI && !triggeredAutoFallback) {
             _telemetry.update {
                 it.withAppliedMeters(
                     inputPeak = m.inputPeakLinear,
                     outputPeak = m.outputPeakLinear,
-                    inputClipped = m.inputClipped,
+                    inputClipped = if (streamRebuildPending) false else m.inputClipped,
                     limiterActive = m.limiterActive,
                     recordedDISeconds = m.recordedDISeconds,
                     rawInputPeak = m.rawInputPeakLinear,
+                    halPreClipActive = if (streamRebuildPending) false else halPreClipLatched,
                 )
             }
             if (s.isRecordingDI && !m.isRecordingDI && m.recordedDISeconds >= 14.9f) {
@@ -1862,6 +1927,34 @@ class GuitarRigController(
         perfReportTick++
         if (perfTick >= 30) {
             perfTick = 0
+            // Refresh live measured timestamp RTL off the main thread so controlMutex_
+            // contention during stream rebuilds never stalls the UI thread.
+            if (activeStreamLiveInput != null && !streamRebuildPending && !statusRefreshInFlight) {
+                statusRefreshInFlight = true
+                scope.launch {
+                    try {
+                        val liveStatus = withContext(ioDispatcher) { ampEngine.getAudioStatus() }
+                        if (activeStreamLiveInput != null &&
+                            !streamRebuildPending &&
+                            liveStatus.running &&
+                            liveStatus.estimatedRoundTripLatencyMs > 0.1
+                        ) {
+                            val curRtl = _uiState.value.routeSummary.roundTripLatencyMs
+                            if (abs(liveStatus.estimatedRoundTripLatencyMs - curRtl) >= 0.3) {
+                                _uiState.update { st ->
+                                    st.copy(
+                                        routeSummary = st.routeSummary.copy(
+                                            roundTripLatencyMs = liveStatus.estimatedRoundTripLatencyMs,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    } finally {
+                        statusRefreshInFlight = false
+                    }
+                }
+            }
             val peek = ampEngine.peekRenderTelemetry()
             val hasSpike = peek.overrunCount > 0 || peek.lateGapCount > 0 || peek.pullErrorCount > 0
             if (hasSpike && nowMs - lastSpikeLogMs >= 2000L) {
@@ -1929,15 +2022,18 @@ class GuitarRigController(
             "AudioRoute: in=\"${s.routeSummary.inputName}\"(id=${s.routeSummary.inputDeviceId},actualId=${status.inputDeviceIdActual},ch=${s.routeSummary.inputChannelCount}) " +
                 "out=\"${s.routeSummary.outputName}\"(id=${s.routeSummary.outputDeviceId}) usb=${s.routeSummary.isUSBInterface} " +
                 "wired=${s.routeSummary.isWiredSafeOutput} sr=${s.routeSummary.sampleRateHz.toInt()} " +
-                "rtl=${String.format(Locale.US, "%.1f", s.routeSummary.roundTripLatencyMs)}ms " +
+                "rtl=${String.format(Locale.US, "%.1f", s.routeSummary.roundTripLatencyMs)}ms" +
+                "(ts=in:${String.format(Locale.US, "%.1f", status.measuredInputLatencyMs)},out:${String.format(Locale.US, "%.1f", status.measuredOutputLatencyMs)}) " +
                 "perfMode=${if (status.outputLowLatency) "LOW_LATENCY" else "NONE"} " +
                 "sharing=in:${if (status.inputSharingExclusive) "EXCL" else "SHARED"},out:${if (status.outputSharingExclusive) "EXCL" else "SHARED"} " +
+                "mmap=in:${if (status.inputMMapUsed) 1 else 0},out:${if (status.outputMMapUsed) 1 else 0} " +
                 "inPreset=${status.inputPresetLabel}(req=${s.ioSettings.inputPreset.wireName}) " +
                 "inFmt=${status.inputFormatLabel}(hw=${status.inputHardwareFormatLabel}) " +
                 "inEnc=[${s.routeSummary.inputEncodingsSummary.ifEmpty { "--" }}] " +
                 "unprocProp=${s.routeSummary.unprocessedInputSupported} sid=${status.inputSessionId} " +
                 "adpf=${if (status.adpfActive) 1 else 0} " +
                 "burst=in:${status.inputBurstFrames},out:${status.outputBurstFrames} " +
+                "buf=in:${status.inputBufferFrames},out:${status.outputBufferFrames} " +
                 "xruns=in:${status.inputXRuns},out:${status.outputXRuns} underruns=${status.ringUnderruns} overruns=${status.ringOverruns}",
         )
         if (lastInputEffectsSummary.isNotBlank() || lastRecordingConfigSummary.isNotBlank()) {
@@ -2378,6 +2474,9 @@ class GuitarRigController(
             if (!route.unprocessedInputSupported) {
                 flags = flags or NativeAmpBridge.INPUT_FLAG_UNPROCESSED_UNSUPPORTED
             }
+            if (route.isUSBInterface) {
+                flags = flags or NativeAmpBridge.INPUT_FLAG_USB_DEVICE
+            }
             return flags
         }
 
@@ -2407,7 +2506,8 @@ class GuitarRigController(
             val cabUs = t.cabIrMaxNs / 1000L
             val gapMaxUs = t.maxCallbackGapNs / 1000L
             val sr = if (t.sampleRate > 1000.0) t.sampleRate else 48_000.0
-            val budgetUs = if (t.lastFrames > 0) ((t.lastFrames.toDouble() / sr) * 1_000_000.0).roundToInt() else 0
+            val framesForBudget = if (t.maxFrames > 0) t.maxFrames else t.lastFrames
+            val budgetUs = if (framesForBudget > 0) ((framesForBudget.toDouble() / sr) * 1_000_000.0).roundToInt() else 0
             val rawPeakDb = AudioMeterMath.linearToDb(rawInPeakLinear)
             val rawRmsDb = AudioMeterMath.linearToDb(rawInRmsLinear)
             val rawInDbStr = if (rawPeakDb <= AudioMeterMath.SILENCE_DB) {
@@ -2421,9 +2521,12 @@ class GuitarRigController(
                 "play=${if (isPlaying) 1 else 0} " +
                 "perfMode=${if (status.outputLowLatency) "LOW_LATENCY" else "NONE"} " +
                 "sharingMode=in:${if (status.inputSharingExclusive) "EXCL" else "SHARED"},out:${if (status.outputSharingExclusive) "EXCL" else "SHARED"} " +
+                "mmap=in:${if (status.inputMMapUsed) 1 else 0},out:${if (status.outputMMapUsed) 1 else 0} " +
                 "inDev=${status.inputDeviceIdActual}(req=$requestedInputDeviceId) sid=${status.inputSessionId} " +
                 "inPreset=${status.inputPresetLabel} inFmt=${status.inputFormatLabel}(hw=${status.inputHardwareFormatLabel}) " +
                 "burstFrames=in:${status.inputBurstFrames},out:${status.outputBurstFrames} " +
+                "bufFrames=in:${status.inputBufferFrames},out:${status.outputBufferFrames} " +
+                "rtl=${String.format(Locale.US, "%.1f", status.estimatedRoundTripLatencyMs)}ms " +
                 "sr=${sr.toInt()} cb=${t.callbackCount} frames=${t.minFrames}..${t.maxFrames} budgetUs=$budgetUs " +
                 "renderAvgUs=$avgUs renderMaxUs=$maxUs pullAvgUs=$pullAvgUs pullMaxUs=$pullMaxUs procMaxUs=$procMaxUs " +
                 "stageMaxUs(pedal=$pedalUs,amp=$ampUs,cab=$cabUs) " +

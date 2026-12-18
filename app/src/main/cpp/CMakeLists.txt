@@ -37,7 +37,7 @@ find_library(aaudio-lib aaudio)
 find_library(log-lib log)
 find_library(android-lib android)
 
-target_link_libraries(miniplayer_amp PRIVATE ${aaudio-lib} ${log-lib} ${android-lib})
+target_link_libraries(miniplayer_amp PRIVATE ${aaudio-lib} ${log-lib} ${android-lib} dl)
 
 # Only JNI entry points are exported; strip unused sections.
 target_link_options(miniplayer_amp PRIVATE

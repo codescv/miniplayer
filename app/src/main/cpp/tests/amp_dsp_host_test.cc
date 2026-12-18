@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "../AmpSignalChain.h"
+#include "../FullDuplexPull.h"
 #include "../NamModelEngine.h"
 #include "../PcmInputConvert.h"
 #include "../StereoSpscRingBuffer.h"
@@ -904,8 +905,20 @@ void testRawInputPeakTracksPreTrimSignal() {
   CHECK(std::fabs(m.inputPeakLinear - expectedTrimmed) < 1e-3f);
   CHECK(!m.inputClipped);
 
+  // An upstream OS/HAL soft-limiter capping at -0.50 dBFS (0.945 linear) must
+  // still trigger inputClipped EVEN when the user dials -30 dB in-app trim,
+  // because post-capture attenuation cannot undo pre-app HAL clipping.
+  p.inputGainDb = -30.0f;
+  chain.updateParams(p);
+  std::vector<float> halClamped(256, 0.945f);
+  chain.processStereo(halClamped.data(), halClamped.data(), outL.data(), outR.data(), 256);
+  const auto mHal = chain.readMeters(true);
+  CHECK(std::fabs(mHal.rawInputPeakLinear - 0.945f) < 1e-4f);
+  CHECK(std::fabs(mHal.rawInputRmsLinear - 0.945f) < 1e-4f);
+  CHECK(mHal.inputClipped);
+
   // An upstream OS/HAL soft-limiter capping at -0.35 dBFS (0.96 linear) must
-  // still trigger inputClipped when inputGainDb == 0.0 so the UI warns the user.
+  // also trigger inputClipped when inputGainDb == 0.0.
   p.inputGainDb = 0.0f;
   chain.updateParams(p);
   std::vector<float> hotIn(256, 0.96f);
@@ -914,6 +927,149 @@ void testRawInputPeakTracksPreTrimSignal() {
   CHECK(std::fabs(mHot.rawInputPeakLinear - 0.96f) < 1e-4f);
   CHECK(std::fabs(mHot.rawInputRmsLinear - 0.96f) < 1e-4f);
   CHECK(mHot.inputClipped);
+}
+
+void testFullDuplexPullDrainMismatchDriftAndUnderrun() {
+  // 1. Startup drain + mismatched 240f USB input vs 192f output over 2000 callbacks
+  //    (simulates RODE AI-1 on OnePlus PKX110: 5 ms in / 4 ms out).
+  FullDuplexPullPolicy policy;
+  policy.reset(/*inBurstFrames=*/240, /*outBurstFrames=*/192);
+  CHECK(policy.cushionFrames() == 240);
+  CHECK(policy.maxBacklogFrames() == 544);
+
+  std::vector<float> fifo;
+  size_t fifoReadPos = 0;
+  int64_t nextSampleIdx = 0;
+  auto pushFrames = [&](int32_t count) {
+    for (int32_t i = 0; i < count; ++i) {
+      fifo.push_back(static_cast<float>(nextSampleIdx++));
+    }
+  };
+  auto availFn = [&]() -> int64_t {
+    return static_cast<int64_t>(fifo.size() - fifoReadPos);
+  };
+  bool splitReads = false;
+  auto readFn = [&](void* dst, int32_t maxFrames) -> int32_t {
+    const int32_t avail = static_cast<int32_t>(fifo.size() - fifoReadPos);
+    if (avail <= 0) return 0;
+    int32_t n = std::min(avail, maxFrames);
+    if (splitReads && n > 128) n = 128;  // Simulate ring wrap-around split
+    auto* out = static_cast<float*>(dst);
+    for (int32_t i = 0; i < n; ++i) {
+      out[i] = fifo[fifoReadPos++];
+    }
+    return n;
+  };
+
+  // Pre-queue 1200 stale startup frames (25 ms Binder start lag)
+  pushFrames(1200);
+  std::vector<uint8_t> raw(1024 * 4, 0);
+  float outL[256] = {};
+  float outR[256] = {};
+
+  // First callback drains stale 1200 frames to 0 and transitions to Cushion
+  const auto rDrain = policy.pull(InputSampleFormat::PcmFloat, 1, raw.data(), 1024,
+                                  outL, outR, 192, readFn, availFn);
+  CHECK(rDrain == FullDuplexPullPolicy::PullOutcome::Priming);
+  CHECK(availFn() == 0);
+  CHECK(policy.phase() == FullDuplexPullPolicy::Phase::Cushion);
+
+  // Feed 1 input burst (240f) and run 2000 output callbacks (4ms each, 5ms input)
+  // with split FIFO wrap-around reads enabled!
+  splitReads = true;
+  pushFrames(240);
+  int64_t expectedSample = -1;
+  int32_t maxObservedBacklog = 0;
+  for (int cb = 0; cb < 2000; ++cb) {
+    const int32_t curAvail = static_cast<int32_t>(availFn());
+    if (curAvail > maxObservedBacklog) maxObservedBacklog = curAvail;
+    const auto res = policy.pull(InputSampleFormat::PcmFloat, 1, raw.data(), 1024,
+                                 outL, outR, 192, readFn, availFn);
+    CHECK(res == FullDuplexPullPolicy::PullOutcome::Ok);
+    if (expectedSample < 0) expectedSample = static_cast<int64_t>(outL[0]);
+    for (int i = 0; i < 192; ++i) {
+      CHECK(std::fabs(outL[i] - static_cast<float>(expectedSample)) < 1e-4f);
+      CHECK(std::fabs(outR[i] - outL[i]) < 1e-6f);
+      ++expectedSample;
+    }
+    // Every 5 output callbacks (20 ms) equals 4 input bursts (4 * 240 = 960 = 5 * 192).
+    // Push 240f at t = 5, 10, 15, 20 ms -> after cb % 5 in {0, 1, 2, 4}.
+    const int mod = cb % 5;
+    if (mod == 0 || mod == 1 || mod == 2 || mod == 4) {
+      pushFrames(240);
+    }
+  }
+  CHECK(policy.underrunCount() == 0);
+  CHECK(policy.overrunCount() == 0);
+  CHECK(maxObservedBacklog <= 384);
+
+  // 2. Clock drift excess (> maxBacklogFrames_ = 544) trims cleanly while
+  //    preserving `cushionFrames_ + totalCallbackFrames` before the read so the
+  //    very next callback STILL survives with 0 underruns even with no new push.
+  pushFrames(700);
+  const auto rTrim = policy.pull(InputSampleFormat::PcmFloat, 1, raw.data(), 1024,
+                                 outL, outR, 192, readFn, availFn);
+  CHECK(rTrim == FullDuplexPullPolicy::PullOutcome::Ok);
+  CHECK(policy.overrunCount() == 1);
+  CHECK(availFn() == 240);
+  const auto rPostTrimNext = policy.pull(InputSampleFormat::PcmFloat, 1, raw.data(), 1024,
+                                         outL, outR, 192, readFn, availFn);
+  CHECK(rPostTrimNext == FullDuplexPullPolicy::PullOutcome::Ok);
+  CHECK(policy.underrunCount() == 0);
+
+  // 3. Large-burst fallback (960f > 512f) + multi-chunk callback (1536f split
+  //    into 1024 + 512) must not loop on underruns or prematurely trim chunk 2.
+  {
+    FullDuplexPullPolicy largePolicy;
+    largePolicy.reset(/*inBurstFrames=*/960, /*outBurstFrames=*/960);
+    CHECK(largePolicy.cushionFrames() == 960);
+    fifo.clear();
+    fifoReadPos = 0;
+    nextSampleIdx = 0;
+    splitReads = false;
+    pushFrames(500);  // startup stale data
+    CHECK(largePolicy.beginCallback(1536, InputSampleFormat::PcmFloat, 1, raw.data(), 1024,
+                                    readFn, availFn) ==
+          FullDuplexPullPolicy::PullOutcome::Priming);
+    CHECK(availFn() == 0);
+    pushFrames(1536);
+    CHECK(largePolicy.beginCallback(1536, InputSampleFormat::PcmFloat, 1, raw.data(), 1024,
+                                    readFn, availFn) ==
+          FullDuplexPullPolicy::PullOutcome::Ok);
+    std::vector<float> bigL(1536, 0.0f), bigR(1536, 0.0f);
+    CHECK(largePolicy.readChunk(InputSampleFormat::PcmFloat, 1, raw.data(), 1024,
+                                bigL.data(), bigR.data(), 1024, readFn) ==
+          FullDuplexPullPolicy::PullOutcome::Ok);
+    CHECK(largePolicy.readChunk(InputSampleFormat::PcmFloat, 1, raw.data(), 1024,
+                                bigL.data() + 1024, bigR.data() + 1024, 512, readFn) ==
+          FullDuplexPullPolicy::PullOutcome::Ok);
+    CHECK(largePolicy.underrunCount() == 0);
+    CHECK(largePolicy.overrunCount() == 0);
+    CHECK(std::fabs(bigL[0] - 500.0f) < 1e-4f);
+    CHECK(std::fabs(bigL[1535] - 2035.0f) < 1e-4f);
+  }
+
+  // 4. Genuine underrun fades tail to 0, zero-pads remainder, and re-cushions
+  fifoReadPos = fifo.size();
+  for (int i = 0; i < 40; ++i) fifo.push_back(1.0f);
+  const auto rUnder = policy.pull(InputSampleFormat::PcmFloat, 1, raw.data(), 1024,
+                                  outL, outR, 192, readFn, availFn);
+  CHECK(rUnder == FullDuplexPullPolicy::PullOutcome::Underrun);
+  CHECK(policy.underrunCount() == 1);
+  CHECK(policy.phase() == FullDuplexPullPolicy::Phase::Cushion);
+  CHECK(std::fabs(outL[0] - 1.0f) < 1e-6f);
+  CHECK(std::fabs(outL[39]) < 1e-6f);   // Faded down to 0 at end of available tail
+  CHECK(std::fabs(outL[100]) < 1e-6f);  // Zero-padded remainder
+
+  // 4. Negative error code surfaces PullOutcome::Error
+  int32_t errCode = 0;
+  policy.reset(192, 192);
+  const auto rErr = policy.pull(
+      InputSampleFormat::PcmFloat, 1, raw.data(), 1024, outL, outR, 192,
+      [](void*, int32_t) -> int32_t { return -899; },
+      []() -> int64_t { return 0; }, &errCode);
+  CHECK(rErr == FullDuplexPullPolicy::PullOutcome::Error);
+  CHECK(errCode == -899);
 }
 
 }  // namespace
@@ -944,6 +1100,8 @@ int main(int argc, char** argv) {
   runTest("PCM input converters (FLOAT/I32/I24/I16 x mono/stereo/quad)",
           testPcmInputConvertersAllFormatsAndChannelLayouts);
   runTest("Raw input peak tracks pre-trim signal", testRawInputPeakTracksPreTrimSignal);
+  runTest("FullDuplexPullPolicy drain/mismatch/drift/underrun",
+          testFullDuplexPullDrainMismatchDriftAndUnderrun);
 
   std::printf("\n%d tests, %d passed, %d failed | %d checks, %d failed\n", gTests,
               gTests - gTestFailures, gTestFailures, gChecks, gFailures);

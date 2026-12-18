@@ -161,8 +161,13 @@ class NativeAmpBridgeJniContractTest {
             "AndroidAudioEngine.h must define kInputFlagUnprocessedUnsupported = 1 << 1",
             engineHeader.contains("kInputFlagUnprocessedUnsupported = 1 << 1"),
         )
+        assertTrue(
+            "AndroidAudioEngine.h must define kInputFlagUsbDevice = 1 << 2",
+            engineHeader.contains("kInputFlagUsbDevice = 1 << 2"),
+        )
         assertEquals(1, NativeAmpBridge.INPUT_FLAG_PREFER_HIGH_RES)
         assertEquals(2, NativeAmpBridge.INPUT_FLAG_UNPROCESSED_UNSUPPORTED)
+        assertEquals(4, NativeAmpBridge.INPUT_FLAG_USB_DEVICE)
 
         val kotlinConsts: Map<String, Int> = NativeAmpBridge.Companion::class.java.declaredFields
             .plus(NativeAmpBridge::class.java.declaredFields)

@@ -96,6 +96,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.miniplayer.app.core.tone.AndroidInputPreset
 import com.miniplayer.app.core.tone.AudioMeterMath
 import com.miniplayer.app.core.tone.GuitarRigController
 import com.miniplayer.app.core.tone.GuitarRigUiState
@@ -490,11 +491,13 @@ fun ToneStudioScreen(
                     ToneDualLevelMeters(
                         controller = controller,
                         inputGainDb = state.ioSettings.inputGainDb,
+                        inputPreset = state.ioSettings.inputPreset,
                         onClearClip = { controller.clearInputClipLatch() },
                         onApplyQuickPad = { padDb ->
                             controller.updateIOSettings { it.copy(inputGainDb = padDb) }
                             controller.clearInputClipLatch()
                         },
+                        onSwitchToCleanUsb = { controller.switchToCleanUsbInput() },
                         onOpenIoSheet = { showIoSheet = true },
                     )
                 }
@@ -995,14 +998,18 @@ private fun ToneChromaticTunerCard(
 private fun ToneDualLevelMeters(
     controller: GuitarRigController,
     inputGainDb: Float,
+    inputPreset: AndroidInputPreset,
     onClearClip: () -> Unit,
     onApplyQuickPad: (Float) -> Unit,
+    onSwitchToCleanUsb: () -> Unit,
     onOpenIoSheet: () -> Unit,
 ) {
     val s = LocalAppStrings.current
     val telemetry by controller.telemetry.collectAsState()
     val hasTrim = abs(inputGainDb) >= 0.1f
-    val isHot = telemetry.inputClipped
+    val isHalPreClip = telemetry.halPreClipActive
+    val isHot = telemetry.inputClipped || isHalPreClip
+    val canSwitchFromUnproc = isHalPreClip && inputPreset == AndroidInputPreset.UNPROCESSED
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier
@@ -1015,7 +1022,7 @@ private fun ToneDualLevelMeters(
                 label = "IN",
                 level = telemetry.inputLevel,
                 peakDb = telemetry.inputPeakDb,
-                alertBadge = if (telemetry.inputClipped) "CLIP" else null,
+                alertBadge = if (isHot) "CLIP" else null,
                 alertColor = ToneAccent.Crimson,
                 modifier = Modifier.weight(1f),
             )
@@ -1034,7 +1041,24 @@ private fun ToneDualLevelMeters(
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (isHot && inputGainDb > -6.0f) {
+                if (canSwitchFromUnproc) {
+                    Surface(
+                        shape = CircleShape,
+                        color = ToneAccent.Coral.copy(alpha = 0.16f),
+                        border = BorderStroke(0.75.dp, ToneAccent.Coral.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(onClick = onSwitchToCleanUsb),
+                    ) {
+                        Text(
+                            text = s.toneMeterSwitchGenericBtn,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ToneAccent.Coral,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                } else if (isHot && !isHalPreClip && inputGainDb > -6.0f) {
                     Surface(
                         shape = CircleShape,
                         color = ToneAccent.Coral.copy(alpha = 0.16f),
@@ -1053,10 +1077,10 @@ private fun ToneDualLevelMeters(
                     }
                 }
                 val trimFormatted = String.format(Locale.US, "%+.1f dB", inputGainDb)
-                val pillText = if (isHot) {
-                    if (hasTrim) "${s.toneMeterInputHotAction} ($trimFormatted)" else s.toneMeterInputHotAction
-                } else {
-                    s.fmt(s.toneMeterTrimChipTpl, trimFormatted)
+                val pillText = when {
+                    isHalPreClip -> s.toneMeterHalClipAction
+                    isHot -> if (hasTrim) "${s.toneMeterInputHotAction} ($trimFormatted)" else s.toneMeterInputHotAction
+                    else -> s.fmt(s.toneMeterTrimChipTpl, trimFormatted)
                 }
                 Surface(
                     shape = CircleShape,

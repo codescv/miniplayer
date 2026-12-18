@@ -15,7 +15,9 @@ data class ToneStoreSnapshot(
     val version: Int = CURRENT_VERSION,
     val presets: List<TonePreset> = TonePackCatalog.builtInPresets,
     val customAssets: List<ToneAssetDescriptor> = emptyList(),
-    val ioSettings: ToneIOSettings = ToneIOSettings(),
+    val ioSettings: ToneIOSettings = ToneIOSettings(
+        ioMigrationVersion = ToneIOSettings.CURRENT_IO_MIGRATION_VERSION,
+    ),
     val selectedPresetId: String? = TonePackCatalog.PRESET_JROCK_ID,
     val arrangementsByTrackId: Map<String, SongToneArrangement> = emptyMap(),
 ) {
@@ -90,9 +92,35 @@ class TonePresetStore(
             val (remappedArrangements, arrChanged) = remapLegacyArrangementPresetIds(loaded.arrangementsByTrackId)
             if (arrChanged) needsPersist = true
 
+            // v1.4.5 one-time I/O migration: v1.4.3/v1.4.4 defaulted USB capture to
+            // UNPROCESSED, which triggers a +20..30 dB MEMS gain + -0.5 dBFS soft-limiter
+            // on OnePlus/Oplus/Qualcomm USB HALs (forcing users to dial -18..-30 dB trim).
+            // Migrate saved UNPROCESSED -> AUTO (now USB-clean GENERIC first) and restore
+            // extreme workaround pads (<= -18 dB) back to 0 dB once.
+            var migratedIo = loaded.ioSettings
+            if (migratedIo.ioMigrationVersion < ToneIOSettings.CURRENT_IO_MIGRATION_VERSION) {
+                val hadBrokenUnproc = migratedIo.inputPreset == AndroidInputPreset.UNPROCESSED
+                val nextPreset = if (hadBrokenUnproc) AndroidInputPreset.AUTO else migratedIo.inputPreset
+                val nextGainDb = if (
+                    migratedIo.inputGainDb <= -18f &&
+                    (hadBrokenUnproc || migratedIo.inputPreset == AndroidInputPreset.AUTO)
+                ) {
+                    0f
+                } else {
+                    migratedIo.inputGainDb
+                }
+                migratedIo = migratedIo.copy(
+                    inputPreset = nextPreset,
+                    inputGainDb = nextGainDb,
+                    ioMigrationVersion = ToneIOSettings.CURRENT_IO_MIGRATION_VERSION,
+                )
+                needsPersist = true
+            }
+
             state = loaded.copy(
                 version = ToneStoreSnapshot.CURRENT_VERSION,
                 presets = canonicalPresets,
+                ioSettings = migratedIo,
                 selectedPresetId = nextSelectedId,
                 arrangementsByTrackId = remappedArrangements,
             )
