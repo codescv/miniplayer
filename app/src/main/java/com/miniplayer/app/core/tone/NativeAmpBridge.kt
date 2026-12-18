@@ -111,10 +111,19 @@ class NativeAmpBridge(sampleRate: Double = 48_000.0, maxBlockSize: Int = 1024) :
         outputDeviceId: Int,
         bufferFrames: Int,
         requestedInputChannels: Int,
+        requestedInputPreset: Int = 0,
     ): NativeAudioStatus = rwLock.read {
         val h = handle
         if (h != 0L) {
-            nativeStartAudioStream(h, liveInput, inputDeviceId, outputDeviceId, bufferFrames, requestedInputChannels)
+            nativeStartAudioStream(
+                h,
+                liveInput,
+                inputDeviceId,
+                outputDeviceId,
+                bufferFrames,
+                requestedInputChannels,
+                requestedInputPreset,
+            )
         } else {
             NativeAudioStatus.unavailable("Native DSP library unavailable")
         }
@@ -307,6 +316,7 @@ class NativeAmpBridge(sampleRate: Double = 48_000.0, maxBlockSize: Int = 1024) :
         outputDeviceId: Int,
         bufferFrames: Int,
         requestedInputChannels: Int,
+        requestedInputPreset: Int,
     ): NativeAudioStatus
     private external fun nativeStopAudioStream(handle: Long)
     private external fun nativeIsAudioStreamRunning(handle: Long): Boolean
@@ -414,9 +424,10 @@ data class NativeAmpMeters(
     val limiterActive: Boolean,
     val recordedDISeconds: Float,
     val isRecordingDI: Boolean,
+    val rawInputPeakLinear: Float = 0f,
 ) {
     companion object {
-        fun empty(): NativeAmpMeters = NativeAmpMeters(0f, 0f, false, 0f, 0f, false, 0f, false)
+        fun empty(): NativeAmpMeters = NativeAmpMeters(0f, 0f, false, 0f, 0f, false, 0f, false, 0f)
     }
 }
 
@@ -453,8 +464,41 @@ data class NativeAudioStatus(
     val estimatedRoundTripLatencyMs: Double,
     val errorCode: Int,
     val errorMessage: String,
+    val inputDeviceIdActual: Int = 0,
+    val inputFormatActual: Int = 0,
+    val inputHardwareFormat: Int = 0,
+    val adpfActive: Boolean = false,
 ) {
+    val inputFormatLabel: String
+        get() = formatLabel(inputFormatActual)
+
+    val inputHardwareFormatLabel: String
+        get() = formatLabel(inputHardwareFormat)
+
+    val inputPresetLabel: String
+        get() = presetLabel(inputPresetActual)
+
     companion object {
+        fun formatLabel(aaudioFormat: Int): String = when (aaudioFormat) {
+            1 -> "I16"
+            2 -> "F32"
+            3 -> "I24"
+            4 -> "I32"
+            0 -> "--"
+            else -> "fmt($aaudioFormat)"
+        }
+
+        fun presetLabel(aaudioPreset: Int): String = when (aaudioPreset) {
+            1 -> "GENERIC"
+            5 -> "CAMCORDER"
+            6 -> "VOICE_REC"
+            7 -> "VOICE_COMM"
+            9 -> "UNPROC"
+            10 -> "VOICE_PERF"
+            0 -> "--"
+            else -> "preset($aaudioPreset)"
+        }
+
         fun unavailable(message: String = ""): NativeAudioStatus = NativeAudioStatus(
             running = false,
             liveInput = false,
@@ -476,6 +520,10 @@ data class NativeAudioStatus(
             estimatedRoundTripLatencyMs = 0.0,
             errorCode = 0,
             errorMessage = message,
+            inputDeviceIdActual = 0,
+            inputFormatActual = 0,
+            inputHardwareFormat = 0,
+            adpfActive = false,
         )
     }
 }

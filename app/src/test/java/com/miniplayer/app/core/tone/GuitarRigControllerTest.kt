@@ -299,6 +299,35 @@ class GuitarRigControllerTest {
         assertTrue(importedPresets)
     }
 
+    @Test
+    fun inputPresetChangeRebuildsLiveStreamAndAppearsInDiagnostics() {
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "USB-Audio - RODE AI-1",
+            outputName = "USB-Audio - RODE AI-1",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            sampleRateHz = 48_000.0,
+            inputChannelCount = 1,
+            inputDeviceId = 1104,
+            outputDeviceId = 1093,
+        )
+        fakeFgs.permissionGranted = true
+        controller.refreshAudioRoute(autoRecognizeInterface = true)
+        controller.setLiveMonitor(true)
+        assertEquals(0, fakeEngine.lastRequestedInputPreset)
+
+        controller.updateIOSettings { it.copy(inputPreset = AndroidInputPreset.GENERIC, inputGainDb = -18f) }
+        assertEquals(AndroidInputPreset.GENERIC.aaudioValue, fakeEngine.lastRequestedInputPreset)
+        assertEquals(-18f, fakeEngine.lastFloats[NativeAmpBridge.F_INPUT_GAIN_DB], 1e-4f)
+
+        val diag = controller.diagnosticsLines().joinToString("\n")
+        assertTrue("Diagnostics should include inPreset", diag.contains("inPreset=UNPROC(req=generic)"))
+        assertTrue("Diagnostics should include inFmt", diag.contains("inFmt=I24(hw=I24)"))
+        assertTrue("Diagnostics should include adpf=1", diag.contains("adpf=1"))
+        assertTrue("Diagnostics should include inGainDb=-18.0", diag.contains("inGainDb=-18.0"))
+    }
+
     // MARK: - Fakes
 
     private class FakeAmpEnginePort : AmpEnginePort {
@@ -306,6 +335,7 @@ class GuitarRigControllerTest {
         var running = false
         var disconnected = false
         var lastLiveInput = false
+        var lastRequestedInputPreset = -1
         var streamSampleRate = 48_000
         var ampLoadCount = 0
         var pedalLoadCount = 0
@@ -325,10 +355,12 @@ class GuitarRigControllerTest {
             outputDeviceId: Int,
             bufferFrames: Int,
             requestedInputChannels: Int,
+            requestedInputPreset: Int,
         ): NativeAudioStatus {
             running = true
             disconnected = false
             lastLiveInput = liveInput
+            lastRequestedInputPreset = requestedInputPreset
             return getAudioStatus()
         }
 
@@ -360,6 +392,10 @@ class GuitarRigControllerTest {
             estimatedRoundTripLatencyMs = 4.2,
             errorCode = 0,
             errorMessage = "",
+            inputDeviceIdActual = 1104,
+            inputFormatActual = 3,
+            inputHardwareFormat = 3,
+            adpfActive = true,
         )
 
         override fun updateParametersPacked(bools: BooleanArray, ints: IntArray, floats: FloatArray) {

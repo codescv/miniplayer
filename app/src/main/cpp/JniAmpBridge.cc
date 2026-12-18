@@ -257,9 +257,9 @@ constexpr const char* kTelemetryClass = "com/miniplayer/app/core/tone/NativeAmpR
 constexpr const char* kNamInfoCtor = "(Ljava/lang/String;Ljava/lang/String;DZDZ[II)V";
 constexpr const char* kNamResultCtor =
     "(Lcom/miniplayer/app/core/tone/NativeNamModelInfo;Ljava/lang/String;)V";
-constexpr const char* kMetersCtor = "(FFZFFZFZ)V";
+constexpr const char* kMetersCtor = "(FFZFFZFZF)V";
 constexpr const char* kTunerCtor = "(ZFIFF)V";
-constexpr const char* kStatusCtor = "(ZZIIIIIIZZZZIIIIIDILjava/lang/String;)V";
+constexpr const char* kStatusCtor = "(ZZIIIIIIZZZZIIIIIDILjava/lang/String;IIIZ)V";
 constexpr const char* kTelemetryCtor = "(JIIIJJJJJJJJJIIIIIIDZZZZZIZJJJJJJ)V";
 
 struct ClassCtor {
@@ -357,7 +357,9 @@ jobject makeStatus(JNIEnv* env, const AndroidAudioStatus& s) {
       static_cast<jint>(s.inputPresetActual), static_cast<jint>(s.inputXRuns),
       static_cast<jint>(s.outputXRuns), static_cast<jint>(s.ringUnderruns),
       static_cast<jint>(s.ringOverruns), static_cast<jdouble>(s.estimatedRoundTripLatencyMs),
-      static_cast<jint>(s.errorCode), msg);
+      static_cast<jint>(s.errorCode), msg,
+      static_cast<jint>(s.inputDeviceIdActual), static_cast<jint>(s.inputFormatActual),
+      static_cast<jint>(s.inputHardwareFormat), static_cast<jboolean>(s.adpfActive));
   env->DeleteLocalRef(msg);
   return o;
 }
@@ -372,7 +374,8 @@ jobject makeMeters(JNIEnv* env, const AmpMetersSnapshot& m) {
                         static_cast<jfloat>(m.outputRmsLinear),
                         static_cast<jboolean>(m.limiterActive),
                         static_cast<jfloat>(m.recordedDISeconds),
-                        static_cast<jboolean>(m.isRecordingDI));
+                        static_cast<jboolean>(m.isRecordingDI),
+                        static_cast<jfloat>(m.rawInputPeakLinear));
 }
 
 jobject makeTuner(JNIEnv* env, const TunerReading& t) {
@@ -513,7 +516,8 @@ AMP_JNI(void, nativeReset)(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
 AMP_JNI(jobject, nativeStartAudioStream)(JNIEnv* env, jobject /*thiz*/, jlong handle,
                                          jboolean liveInput, jint inputDeviceId,
                                          jint outputDeviceId, jint bufferFrames,
-                                         jint requestedInputChannels) {
+                                         jint requestedInputChannels,
+                                         jint requestedInputPreset) {
   HandleRef h(handle);
   if (!h) {
     AndroidAudioStatus s;
@@ -524,7 +528,8 @@ AMP_JNI(jobject, nativeStartAudioStream)(JNIEnv* env, jobject /*thiz*/, jlong ha
   const AndroidAudioStatus s =
       h->engine.start(liveInput == JNI_TRUE, inputDeviceId, outputDeviceId,
                       std::clamp(static_cast<int>(bufferFrames), 16, 4096),
-                      std::clamp(static_cast<int>(requestedInputChannels), 1, 16));
+                      std::clamp(static_cast<int>(requestedInputChannels), 1, 16),
+                      static_cast<int32_t>(requestedInputPreset));
   return makeStatus(env, s);
 }
 
@@ -596,7 +601,7 @@ AMP_JNI(void, nativeUpdateParametersPacked)(JNIEnv* env, jobject /*thiz*/, jlong
   p.auditionSource = static_cast<AuditionSource>(std::clamp<jint>(i[I_AUDITION_SOURCE], 0, 5));
 
   p.interfaceDbu = finiteOr(f[F_INTERFACE_DBU], p.interfaceDbu);
-  p.inputGainDb = finiteOr(f[F_INPUT_GAIN_DB], p.inputGainDb);
+  p.inputGainDb = std::clamp(finiteOr(f[F_INPUT_GAIN_DB], p.inputGainDb), -36.0f, 24.0f);
   p.masterGainLinear = finiteOr(f[F_MASTER_GAIN_LINEAR], p.masterGainLinear);
   p.gateThresholdDb = finiteOr(f[F_GATE_THRESHOLD_DB], p.gateThresholdDb);
   p.gateReleaseMs = finiteOr(f[F_GATE_RELEASE_MS], p.gateReleaseMs);

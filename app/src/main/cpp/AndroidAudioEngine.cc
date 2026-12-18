@@ -1,6 +1,8 @@
 #include "AndroidAudioEngine.h"
 
 #include <android/log.h>
+#include <android/performance_hint.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -29,6 +31,38 @@ std::string resultText(aaudio_result_t r) {
 }
 
 constexpr int32_t kNoPreset = -1;
+
+InputSampleFormat toInputSampleFormat(aaudio_format_t fmt) {
+  switch (fmt) {
+    case AAUDIO_FORMAT_PCM_FLOAT:
+      return InputSampleFormat::PcmFloat;
+    case AAUDIO_FORMAT_PCM_I32:
+      return InputSampleFormat::PcmI32;
+    case AAUDIO_FORMAT_PCM_I24_PACKED:
+      return InputSampleFormat::PcmI24Packed;
+    case AAUDIO_FORMAT_PCM_I16:
+      return InputSampleFormat::PcmI16;
+    default:
+      return InputSampleFormat::Unspecified;
+  }
+}
+
+bool isPresetSupportedOnApi(int32_t preset) {
+  if (preset == kNoPreset) return true;
+  if (preset == AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE) {
+    if (__builtin_available(android 29, *)) return true;
+    return false;
+  }
+  if (preset == AAUDIO_INPUT_PRESET_UNPROCESSED ||
+      preset == AAUDIO_INPUT_PRESET_GENERIC ||
+      preset == AAUDIO_INPUT_PRESET_VOICE_RECOGNITION ||
+      preset == AAUDIO_INPUT_PRESET_CAMCORDER ||
+      preset == AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION) {
+    if (__builtin_available(android 28, *)) return true;
+    return false;
+  }
+  return false;
+}
 
 }  // namespace
 
@@ -82,70 +116,196 @@ aaudio_result_t AndroidAudioEngine::openOutput(int32_t deviceId,
 
 aaudio_result_t AndroidAudioEngine::openInput(int32_t deviceId,
                                               int32_t sampleRate,
-                                              int32_t requestedChannels) {
+                                              int32_t requestedChannels,
+                                              int32_t requestedPreset) {
   const int32_t req = std::clamp(requestedChannels, 1, 16);
   std::array<int32_t, 2> channelLadder{req, 1};
   const int channelSteps = (req == 1) ? 1 : 2;
 
-  std::array<int32_t, 4> presets{};
+  std::array<int32_t, 6> presets{};
   int presetCount = 0;
-  if (__builtin_available(android 28, *)) {
-    presets[presetCount++] = AAUDIO_INPUT_PRESET_UNPROCESSED;
-  }
-  if (__builtin_available(android 29, *)) {
-    presets[presetCount++] = AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE;
-  }
-  if (__builtin_available(android 28, *)) {
-    presets[presetCount++] = AAUDIO_INPUT_PRESET_VOICE_RECOGNITION;
-  }
-  presets[presetCount++] = kNoPreset;  // platform default
+  auto pushPresetUnique = [&](int32_t p) {
+    if (!isPresetSupportedOnApi(p)) return;
+    for (int i = 0; i < presetCount; ++i) {
+      if (presets[i] == p) return;
+    }
+    if (presetCount < static_cast<int>(presets.size())) {
+      presets[presetCount++] = p;
+    }
+  };
 
-  static constexpr std::array<aaudio_sharing_mode_t, 2> kSharing{
-      AAUDIO_SHARING_MODE_EXCLUSIVE, AAUDIO_SHARING_MODE_SHARED};
+  const bool hasExplicitPreset = requestedPreset > 0 && isPresetSupportedOnApi(requestedPreset);
+  if (hasExplicitPreset) {
+    pushPresetUnique(requestedPreset);
+  }
+  pushPresetUnique(AAUDIO_INPUT_PRESET_UNPROCESSED);
+  pushPresetUnique(AAUDIO_INPUT_PRESET_GENERIC);
+  pushPresetUnique(AAUDIO_INPUT_PRESET_VOICE_PERFORMANCE);
+  pushPresetUnique(AAUDIO_INPUT_PRESET_VOICE_RECOGNITION);
+  pushPresetUnique(kNoPreset);
 
   aaudio_result_t lastErr = AAUDIO_ERROR_UNAVAILABLE;
-  for (int c = 0; c < channelSteps; ++c) {
-    for (int p = 0; p < presetCount; ++p) {
-      for (const aaudio_sharing_mode_t sharing : kSharing) {
-        AAudioStreamBuilder* b = nullptr;
-        aaudio_result_t r = AAudio_createStreamBuilder(&b);
-        if (r != AAUDIO_OK || b == nullptr) return r != AAUDIO_OK ? r : AAUDIO_ERROR_INTERNAL;
-        AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
-        AAudioStreamBuilder_setDeviceId(b, deviceId > 0 ? deviceId : AAUDIO_UNSPECIFIED);
-        AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
-        AAudioStreamBuilder_setChannelCount(b, channelLadder[c]);
-        AAudioStreamBuilder_setSampleRate(b, sampleRate);
-        AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-        AAudioStreamBuilder_setSharingMode(b, sharing);
-        if (presets[p] != kNoPreset) {
-          if (__builtin_available(android 28, *)) {
-            AAudioStreamBuilder_setInputPreset(b, presets[p]);
-          }
-        }
-        AAudioStreamBuilder_setDataCallback(b, &AndroidAudioEngine::inputCallback, this);
-        AAudioStreamBuilder_setErrorCallback(b, &AndroidAudioEngine::errorCallback, this);
-        AAudioStream* s = nullptr;
-        r = AAudioStreamBuilder_openStream(b, &s);
-        AAudioStreamBuilder_delete(b);
-        if (r != AAUDIO_OK || s == nullptr) {
-          lastErr = (r != AAUDIO_OK) ? r : AAUDIO_ERROR_INTERNAL;
-          continue;
-        }
-        const bool rateOk = AAudioStream_getSampleRate(s) == sampleRate;
-        const bool formatOk = AAudioStream_getFormat(s) == AAUDIO_FORMAT_PCM_FLOAT;
-        const int32_t ch = AAudioStream_getChannelCount(s);
-        if (!rateOk || !formatOk || ch < 1) {
-          AAudioStream_close(s);
-          lastErr = rateOk ? AAUDIO_ERROR_INVALID_FORMAT : AAUDIO_ERROR_INVALID_RATE;
-          continue;
-        }
-        inStream_ = s;
-        inChannels_ = ch;
-        inputPresetActual_ = 0;
-        if (__builtin_available(android 28, *)) {
-          inputPresetActual_ = AAudioStream_getInputPreset(s);
-        }
+
+  auto tryOpen = [&](int32_t devId, int32_t chReq, int32_t preset,
+                     aaudio_sharing_mode_t sharing, aaudio_format_t reqFmt,
+                     bool requireExclusive, bool requireExactDevice) -> bool {
+    AAudioStreamBuilder* b = nullptr;
+    aaudio_result_t r = AAudio_createStreamBuilder(&b);
+    if (r != AAUDIO_OK || b == nullptr) {
+      lastErr = (r != AAUDIO_OK) ? r : AAUDIO_ERROR_INTERNAL;
+      return false;
+    }
+    AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
+    AAudioStreamBuilder_setDeviceId(b, devId > 0 ? devId : AAUDIO_UNSPECIFIED);
+    AAudioStreamBuilder_setFormat(b, reqFmt);
+    AAudioStreamBuilder_setChannelCount(b, chReq);
+    AAudioStreamBuilder_setSampleRate(b, sampleRate);
+    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setSharingMode(b, sharing);
+    if (preset != kNoPreset) {
+      if (__builtin_available(android 28, *)) {
+        AAudioStreamBuilder_setInputPreset(b, preset);
+      }
+    }
+    AAudioStreamBuilder_setDataCallback(b, &AndroidAudioEngine::inputCallback, this);
+    AAudioStreamBuilder_setErrorCallback(b, &AndroidAudioEngine::errorCallback, this);
+    AAudioStream* s = nullptr;
+    r = AAudioStreamBuilder_openStream(b, &s);
+    AAudioStreamBuilder_delete(b);
+    if (r != AAUDIO_OK || s == nullptr) {
+      lastErr = (r != AAUDIO_OK) ? r : AAUDIO_ERROR_INTERNAL;
+      return false;
+    }
+
+    const bool rateOk = AAudioStream_getSampleRate(s) == sampleRate;
+    const aaudio_format_t actualFmt = AAudioStream_getFormat(s);
+    const InputSampleFormat parsedFmt = toInputSampleFormat(actualFmt);
+    const int32_t ch = AAudioStream_getChannelCount(s);
+    const aaudio_sharing_mode_t actualSharing = AAudioStream_getSharingMode(s);
+    const int32_t actualDevId = AAudioStream_getDeviceId(s);
+
+    if (!rateOk || !isSupportedInputFormat(parsedFmt) || ch < 1) {
+      AAudioStream_close(s);
+      lastErr = rateOk ? AAUDIO_ERROR_INVALID_FORMAT : AAUDIO_ERROR_INVALID_RATE;
+      return false;
+    }
+    if (requireExclusive && actualSharing != AAUDIO_SHARING_MODE_EXCLUSIVE) {
+      // AAudio can silently downgrade EXCLUSIVE -> SHARED (e.g. when the HAL
+      // requires AudioFlinger format conversion or rejects the preset on MMAP).
+      // Reject here so earlier phases keep hunting for a true MMAP EXCLUSIVE
+      // path before falling back to SHARED.
+      AAudioStream_close(s);
+      lastErr = AAUDIO_ERROR_UNAVAILABLE;
+      return false;
+    }
+    if (requireExactDevice && devId > 0 && actualDevId != 0 && actualDevId != devId) {
+      AAudioStream_close(s);
+      lastErr = AAUDIO_ERROR_UNAVAILABLE;
+      return false;
+    }
+
+    inStream_ = s;
+    inChannels_ = ch;
+    inputFormat_ = parsedFmt;
+    inputFormatActual_ = static_cast<int32_t>(actualFmt);
+    inputDeviceIdActual_ = actualDevId;
+    inputPresetActual_ = 0;
+    if (__builtin_available(android 28, *)) {
+      inputPresetActual_ = AAudioStream_getInputPreset(s);
+    }
+    inputHardwareFormat_ = 0;
+    if (__builtin_available(android 34, *)) {
+      const aaudio_format_t hwFmt = AAudioStream_getHardwareFormat(s);
+      inputHardwareFormat_ = hwFmt > 0 ? static_cast<int32_t>(hwFmt) : 0;
+    }
+    AMP_LOGI(
+        "AAudio input opened dev=%d(req=%d) ch=%d sr=%d sharing=%s preset=%d(req=%d) fmt=%d hwFmt=%d burst=%d",
+        inputDeviceIdActual_, devId, inChannels_, sampleRate,
+        actualSharing == AAUDIO_SHARING_MODE_EXCLUSIVE ? "EXCL" : "SHARED",
+        inputPresetActual_, preset, inputFormatActual_, inputHardwareFormat_,
+        AAudioStream_getFramesPerBurst(s));
+    return true;
+  };
+
+  // 0. If the user explicitly selected an input preset, try that preset across
+  // all channel counts on the requested device (hardware-native EXCLUSIVE ->
+  // SHARED native -> SHARED float) before falling back to other presets.
+  if (hasExplicitPreset) {
+    const int32_t p = presets[0];
+    for (int c = 0; c < channelSteps; ++c) {
+      const int32_t chReq = channelLadder[c];
+      if (tryOpen(deviceId, chReq, p, AAUDIO_SHARING_MODE_EXCLUSIVE,
+                  AAUDIO_FORMAT_UNSPECIFIED, /*requireExclusive=*/true,
+                  /*requireExactDevice=*/true)) {
         return AAUDIO_OK;
+      }
+      if (tryOpen(deviceId, chReq, p, AAUDIO_SHARING_MODE_SHARED,
+                  AAUDIO_FORMAT_UNSPECIFIED, /*requireExclusive=*/false,
+                  /*requireExactDevice=*/true)) {
+        return AAUDIO_OK;
+      }
+      if (tryOpen(deviceId, chReq, p, AAUDIO_SHARING_MODE_SHARED,
+                  AAUDIO_FORMAT_PCM_FLOAT, /*requireExclusive=*/false,
+                  /*requireExactDevice=*/true)) {
+        return AAUDIO_OK;
+      }
+    }
+  }
+
+  const int startIdx = hasExplicitPreset ? 1 : 0;
+
+  // 1-3. Exhaust all channel steps on the requested deviceId BEFORE ever
+  // dropping deviceId (prevents a 2-ch USB interface from silently falling back
+  // to the built-in stereo mic array before trying 1-ch on the USB interface).
+  for (int c = 0; c < channelSteps; ++c) {
+    const int32_t chReq = channelLadder[c];
+
+    // Phase 1: True hardware-native MMAP EXCLUSIVE (bypasses AudioFlinger
+    // RecordThread OEM mic-gain/AGC effects when supported by the USB HAL).
+    for (int p = startIdx; p < presetCount; ++p) {
+      if (tryOpen(deviceId, chReq, presets[p], AAUDIO_SHARING_MODE_EXCLUSIVE,
+                  AAUDIO_FORMAT_UNSPECIFIED, /*requireExclusive=*/true,
+                  /*requireExactDevice=*/true)) {
+        return AAUDIO_OK;
+      }
+    }
+
+    // Phase 2: SHARED with hardware-preferred format (avoids forced float
+    // conversion when the HAL prefers 24-bit/32-bit/16-bit PCM).
+    for (int p = startIdx; p < presetCount; ++p) {
+      if (tryOpen(deviceId, chReq, presets[p], AAUDIO_SHARING_MODE_SHARED,
+                  AAUDIO_FORMAT_UNSPECIFIED, /*requireExclusive=*/false,
+                  /*requireExactDevice=*/true)) {
+        return AAUDIO_OK;
+      }
+    }
+
+    // Phase 3: SHARED with explicit PCM_FLOAT fallback (exact device).
+    for (int p = startIdx; p < presetCount; ++p) {
+      if (tryOpen(deviceId, chReq, presets[p], AAUDIO_SHARING_MODE_SHARED,
+                  AAUDIO_FORMAT_PCM_FLOAT, /*requireExclusive=*/false,
+                  /*requireExactDevice=*/true)) {
+        return AAUDIO_OK;
+      }
+    }
+  }
+
+  // Phase 4: Last-resort relaxed device ID (only after every channel count and
+  // preset failed on explicit deviceId, e.g. stale ID during USB hotplug).
+  if (deviceId > 0) {
+    for (int c = 0; c < channelSteps; ++c) {
+      const int32_t chReq = channelLadder[c];
+      for (int p = 0; p < presetCount; ++p) {
+        if (tryOpen(0, chReq, presets[p], AAUDIO_SHARING_MODE_SHARED,
+                    AAUDIO_FORMAT_UNSPECIFIED, /*requireExclusive=*/false,
+                    /*requireExactDevice=*/false)) {
+          return AAUDIO_OK;
+        }
+        if (tryOpen(0, chReq, presets[p], AAUDIO_SHARING_MODE_SHARED,
+                    AAUDIO_FORMAT_PCM_FLOAT, /*requireExclusive=*/false,
+                    /*requireExactDevice=*/false)) {
+          return AAUDIO_OK;
+        }
       }
     }
   }
@@ -157,6 +317,8 @@ void AndroidAudioEngine::closeStreamsLocked() {
   if (outStream_) AAudioStream_requestStop(outStream_);
   if (inStream_) AAudioStream_requestStop(inStream_);
   if (outStream_) {
+    // AAudioStream_close blocks until any in-flight outputCallback exits, so
+    // releasing adpfSession_ right afterward is strictly race-free.
     AAudioStream_close(outStream_);
     outStream_ = nullptr;
   }
@@ -164,13 +326,22 @@ void AndroidAudioEngine::closeStreamsLocked() {
     AAudioStream_close(inStream_);
     inStream_ = nullptr;
   }
+  if (adpfSession_) {
+    if (__builtin_available(android 33, *)) {
+      APerformanceHint_closeSession(adpfSession_);
+    }
+    adpfSession_ = nullptr;
+  }
+  adpfAttempted_.store(false, std::memory_order_release);
+  adpfActive_.store(false, std::memory_order_release);
 }
 
 AndroidAudioStatus AndroidAudioEngine::start(bool liveInput,
                                              int32_t inputDeviceId,
                                              int32_t outputDeviceId,
                                              int32_t bufferFrames,
-                                             int32_t requestedInputChannels) {
+                                             int32_t requestedInputChannels,
+                                             int32_t requestedInputPreset) {
   std::lock_guard<std::mutex> lock(controlMutex_);
   closeStreamsLocked();
   disconnected_.store(false, std::memory_order_release);
@@ -179,6 +350,10 @@ AndroidAudioStatus AndroidAudioEngine::start(bool liveInput,
   liveInput_ = liveInput;
   inChannels_ = 0;
   inputPresetActual_ = 0;
+  inputDeviceIdActual_ = 0;
+  inputFormat_ = InputSampleFormat::PcmFloat;
+  inputFormatActual_ = 0;
+  inputHardwareFormat_ = 0;
 
   auto fail = [&](aaudio_result_t r, const std::string& what) {
     closeStreamsLocked();
@@ -197,7 +372,7 @@ AndroidAudioStatus AndroidAudioEngine::start(bool liveInput,
 
   // 2. Input stream locked to the output rate (live mode only).
   if (liveInput_) {
-    r = openInput(inputDeviceId, sampleRate_, requestedInputChannels);
+    r = openInput(inputDeviceId, sampleRate_, requestedInputChannels, requestedInputPreset);
     if (r != AAUDIO_OK) return fail(r, "Input stream open failed");
   }
 
@@ -211,6 +386,14 @@ AndroidAudioStatus AndroidAudioEngine::start(bool liveInput,
   ring_->reset(static_cast<uint32_t>(targetPrime), static_cast<uint32_t>(maxFill));
   lastCallbackNs_ = 0;
   pendingReset_.store(false, std::memory_order_relaxed);
+  // Target 70% of one output burst duration so ADPF keeps DVFS headroom above
+  // dual-NAM callback spikes without burning peak clock unnecessarily.
+  adpfTargetNs_ = std::max<int64_t>(
+      1'000'000,
+      static_cast<int64_t>((static_cast<double>(outBurst) / static_cast<double>(sampleRate_)) *
+                           1e9 * 0.70));
+  adpfAttempted_.store(false, std::memory_order_release);
+  adpfActive_.store(false, std::memory_order_release);
 
   // 4. Start input first (so the ring fills), then output.
   if (inStream_) {
@@ -221,8 +404,9 @@ AndroidAudioStatus AndroidAudioEngine::start(bool liveInput,
   r = AAudioStream_requestStart(outStream_);
   if (r != AAUDIO_OK) return fail(r, "Output stream start failed");
 
-  AMP_LOGI("AAudio started live=%d sr=%d inCh=%d outBurst=%d inBurst=%d prime=%d",
-           liveInput_ ? 1 : 0, sampleRate_, inChannels_, outBurst, inBurst, targetPrime);
+  AMP_LOGI("AAudio started live=%d sr=%d inCh=%d outBurst=%d inBurst=%d prime=%d adpfTargetUs=%lld",
+           liveInput_ ? 1 : 0, sampleRate_, inChannels_, outBurst, inBurst, targetPrime,
+           static_cast<long long>(adpfTargetNs_ / 1000));
   return buildStatusLocked();
 }
 
@@ -259,8 +443,13 @@ AndroidAudioStatus AndroidAudioEngine::buildStatusLocked() {
     s.inputLowLatency = AAudioStream_getPerformanceMode(inStream_) ==
                         AAUDIO_PERFORMANCE_MODE_LOW_LATENCY;
     s.inputPresetActual = inputPresetActual_;
+    const int32_t liveDevId = AAudioStream_getDeviceId(inStream_);
+    s.inputDeviceIdActual = liveDevId > 0 ? liveDevId : inputDeviceIdActual_;
+    s.inputFormatActual = inputFormatActual_;
+    s.inputHardwareFormat = inputHardwareFormat_;
     s.inputXRuns = std::max<int32_t>(0, AAudioStream_getXRunCount(inStream_));
   }
+  s.adpfActive = adpfActive_.load(std::memory_order_acquire);
   s.ringUnderruns = static_cast<int32_t>(ring_->underrunCount());
   s.ringOverruns = static_cast<int32_t>(ring_->overrunCount());
   if (s.sampleRate > 0) {
@@ -319,7 +508,7 @@ aaudio_data_callback_result_t AndroidAudioEngine::outputCallback(
 aaudio_data_callback_result_t AndroidAudioEngine::inputCallback(
     AAudioStream* /*stream*/, void* userData, void* audioData, int32_t numFrames) {
   auto* self = static_cast<AndroidAudioEngine*>(userData);
-  return self->onInput(static_cast<const float*>(audioData), numFrames);
+  return self->onInput(audioData, numFrames);
 }
 
 void AndroidAudioEngine::errorCallback(AAudioStream* /*stream*/, void* userData,
@@ -331,26 +520,16 @@ void AndroidAudioEngine::errorCallback(AAudioStream* /*stream*/, void* userData,
   self->disconnected_.store(true, std::memory_order_release);
 }
 
-aaudio_data_callback_result_t AndroidAudioEngine::onInput(const float* in,
+aaudio_data_callback_result_t AndroidAudioEngine::onInput(const void* in,
                                                           int32_t numFrames) {
   if (in == nullptr || numFrames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
   const int32_t ch = std::max<int32_t>(1, inChannels_);
   int32_t done = 0;
   while (done < numFrames) {
     const int32_t n = std::min(numFrames - done, kMaxDspBlockFrames);
-    const float* src = in + static_cast<size_t>(done) * ch;
-    if (ch == 1) {
-      for (int32_t i = 0; i < n; ++i) {
-        inL_[i] = src[i];
-        inR_[i] = src[i];
-      }
-    } else {
-      for (int32_t i = 0; i < n; ++i) {
-        inL_[i] = src[static_cast<size_t>(i) * ch];
-        inR_[i] = src[static_cast<size_t>(i) * ch + 1];
-      }
+    if (deinterleaveInputToStereoFloat(inputFormat_, in, done, n, ch, inL_, inR_)) {
+      ring_->write(inL_, inR_, static_cast<uint32_t>(n));
     }
-    ring_->write(inL_, inR_, static_cast<uint32_t>(n));
     done += n;
   }
   return AAUDIO_CALLBACK_RESULT_CONTINUE;
@@ -359,8 +538,25 @@ aaudio_data_callback_result_t AndroidAudioEngine::onInput(const float* in,
 aaudio_data_callback_result_t AndroidAudioEngine::onOutput(float* out,
                                                            int32_t numFrames) {
   if (out == nullptr || numFrames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
+
+  // Bind the one-time ADPF session BEFORE sampling `t0` so its initial Binder
+  // IPC never pollutes `renderMaxUs`, `overrunCount`, or the first ADPF work
+  // duration report.
+  const bool didInitAdpf = !adpfAttempted_.exchange(true, std::memory_order_acq_rel);
+  if (didInitAdpf) {
+    if (__builtin_available(android 33, *)) {
+      if (auto* mgr = APerformanceHint_getManager()) {
+        const int32_t tid = static_cast<int32_t>(gettid());
+        adpfSession_ = APerformanceHint_createSession(mgr, &tid, 1, adpfTargetNs_);
+        if (adpfSession_ != nullptr) {
+          adpfActive_.store(true, std::memory_order_release);
+        }
+      }
+    }
+  }
+
   const uint64_t t0 = nowNs();
-  const uint64_t gapNs = lastCallbackNs_ ? (t0 - lastCallbackNs_) : 0;
+  const uint64_t gapNs = (!didInitAdpf && lastCallbackNs_) ? (t0 - lastCallbackNs_) : 0;
   lastCallbackNs_ = t0;
 
   if (pendingReset_.exchange(false, std::memory_order_acq_rel)) chain_->reset();
@@ -409,6 +605,12 @@ aaudio_data_callback_result_t AndroidAudioEngine::onOutput(float* out,
     done += n;
   }
   const uint64_t renderNs = nowNs() - t0;
+  if (adpfSession_ != nullptr) {
+    if (__builtin_available(android 33, *)) {
+      APerformanceHint_reportActualWorkDuration(
+          adpfSession_, std::max<int64_t>(1, static_cast<int64_t>(renderNs)));
+    }
+  }
   chain_->recordRenderCallbackTiming(numFrames, renderNs, pullNs, pullStatus, gapNs);
   return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }

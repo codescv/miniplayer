@@ -633,6 +633,12 @@ interface AppStrings {
     val toneIoSpeakerOverride: String
     val toneIoPerfHeader: String
     val toneIoPerfSummaryTpl: String
+    val toneIoCaptureDetailTpl: String
+    val toneIoInputPresetHeader: String
+    val toneIoInputPresetHint: String
+    val toneIoInputPadHeader: String
+    val toneMeterInputHotAction: String
+    val toneMeterTrimChipTpl: String
     val toneAssetPickerAmpTitle: String
     val toneAssetPickerPedalTitle: String
     val toneAssetPickerIrTitle: String
@@ -1418,6 +1424,12 @@ interface AppStrings {
             override val toneIoSpeakerOverride = "允许扬声器外放监听（谨慎开启）"
             override val toneIoPerfHeader = "实时 AAudio 引擎状态"
             override val toneIoPerfSummaryTpl = "模式 {0} · 共享 {1} · 突发 {2}f · 欠载 {3}"
+            override val toneIoCaptureDetailTpl = "采集 {0} · 格式 {1} · {2}"
+            override val toneIoInputPresetHeader = "安卓输入采集模式 (USB 增益绕过)"
+            override val toneIoInputPresetHint = "部分安卓 USB 声卡在共享模式下会被系统叠加额外麦克风增益；若 IN 容易爆表，可切换采集模式或使用下方衰减。"
+            override val toneIoInputPadHeader = "快捷输入衰减 (dB)"
+            override val toneMeterInputHotAction = "输入过热 · 调衰减"
+            override val toneMeterTrimChipTpl = "输入增益 {0}"
             override val toneAssetPickerAmpTitle = "选择箱头模型 (NAM)"
             override val toneAssetPickerPedalTitle = "选择单块模型 (NAM)"
             override val toneAssetPickerIrTitle = "选择箱体 IR (.wav)"
@@ -2098,6 +2110,12 @@ interface AppStrings {
             override val toneIoSpeakerOverride = "Allow Speaker Live Monitoring (Use Caution)"
             override val toneIoPerfHeader = "Real-Time AAudio Engine"
             override val toneIoPerfSummaryTpl = "Mode {0} · Sharing {1} · Burst {2}f · Underruns {3}"
+            override val toneIoCaptureDetailTpl = "Preset {0} · Format {1} · {2}"
+            override val toneIoInputPresetHeader = "Android Input Capture Preset"
+            override val toneIoInputPresetHint = "Some Android USB HALs add mic boost in shared mode; if IN runs hot, try another preset or apply a quick input pad below."
+            override val toneIoInputPadHeader = "Quick Input Pad (dB)"
+            override val toneMeterInputHotAction = "IN Hot · Adjust Pad"
+            override val toneMeterTrimChipTpl = "IN Trim {0}"
             override val toneAssetPickerAmpTitle = "Select Amp Model (NAM)"
             override val toneAssetPickerPedalTitle = "Select Pedal Model (NAM)"
             override val toneAssetPickerIrTitle = "Select Cabinet IR (.wav)"
@@ -2778,6 +2796,12 @@ interface AppStrings {
             override val toneIoSpeakerOverride = "スピーカー出力モニターを許可（注意）"
             override val toneIoPerfHeader = "リアルタイム AAudio 状態"
             override val toneIoPerfSummaryTpl = "モード {0} · 共有 {1} · バースト {2}f · 欠落 {3}"
+            override val toneIoCaptureDetailTpl = "モード {0} · 形式 {1} · {2}"
+            override val toneIoInputPresetHeader = "Android 入力キャプチャモード"
+            override val toneIoInputPresetHint = "一部の Android USB HAL は共有モードでマイクゲインを自動加算します。IN が高すぎる場合はモード切替かパッド減衰をお試しください。"
+            override val toneIoInputPadHeader = "クイック入力パッド (dB)"
+            override val toneMeterInputHotAction = "入力過大 · パッド調整"
+            override val toneMeterTrimChipTpl = "入力トリム {0}"
             override val toneAssetPickerAmpTitle = "アンプモデルを選択 (NAM)"
             override val toneAssetPickerPedalTitle = "ペダルモデルを選択 (NAM)"
             override val toneAssetPickerIrTitle = "キャビネット IR を選択 (.wav)"

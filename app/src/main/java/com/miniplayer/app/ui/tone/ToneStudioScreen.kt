@@ -489,7 +489,9 @@ fun ToneStudioScreen(
                     // Isolated 30 Hz IN / OUT dBFS Meters
                     ToneDualLevelMeters(
                         controller = controller,
+                        inputGainDb = state.ioSettings.inputGainDb,
                         onClearClip = { controller.clearInputClipLatch() },
+                        onOpenIoSheet = { showIoSheet = true },
                     )
                 }
             }
@@ -988,32 +990,80 @@ private fun ToneChromaticTunerCard(
 @Composable
 private fun ToneDualLevelMeters(
     controller: GuitarRigController,
+    inputGainDb: Float,
     onClearClip: () -> Unit,
+    onOpenIoSheet: () -> Unit,
 ) {
+    val s = LocalAppStrings.current
     val telemetry by controller.telemetry.collectAsState()
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClearClip),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        SingleLevelMeter(
-            label = "IN",
-            level = telemetry.inputLevel,
-            peakDb = telemetry.inputPeakDb,
-            alertBadge = if (telemetry.inputClipped) "CLIP" else null,
-            alertColor = ToneAccent.Crimson,
-            modifier = Modifier.weight(1f),
-        )
-        SingleLevelMeter(
-            label = "OUT",
-            level = telemetry.outputLevel,
-            peakDb = telemetry.outputPeakDb,
-            alertBadge = if (telemetry.limiterActive) "LIM" else null,
-            alertColor = ToneAccent.Gold,
-            modifier = Modifier.weight(1f),
-        )
+    val hasTrim = abs(inputGainDb) >= 0.1f
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onClearClip),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SingleLevelMeter(
+                label = "IN",
+                level = telemetry.inputLevel,
+                peakDb = telemetry.inputPeakDb,
+                alertBadge = if (telemetry.inputClipped) "CLIP" else null,
+                alertColor = ToneAccent.Crimson,
+                modifier = Modifier.weight(1f),
+            )
+            SingleLevelMeter(
+                label = "OUT",
+                level = telemetry.outputLevel,
+                peakDb = telemetry.outputPeakDb,
+                alertBadge = if (telemetry.limiterActive) "LIM" else null,
+                alertColor = ToneAccent.Gold,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        if (telemetry.inputClipped || hasTrim) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val isHot = telemetry.inputClipped
+                val trimFormatted = String.format(Locale.US, "%+.1f dB", inputGainDb)
+                val pillText = if (isHot) {
+                    if (hasTrim) "${s.toneMeterInputHotAction} ($trimFormatted)" else s.toneMeterInputHotAction
+                } else {
+                    s.fmt(s.toneMeterTrimChipTpl, trimFormatted)
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = if (isHot) {
+                        ToneAccent.Crimson.copy(alpha = 0.14f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    },
+                    border = BorderStroke(
+                        0.75.dp,
+                        if (isHot) {
+                            ToneAccent.Crimson.copy(alpha = 0.45f)
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                        },
+                    ),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenIoSheet),
+                ) {
+                    Text(
+                        text = pillText,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isHot) ToneAccent.Crimson else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        }
     }
 }
 

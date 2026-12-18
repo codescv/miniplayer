@@ -60,7 +60,7 @@ struct AmpChainParams {
       10.0f;  // e.g. Audient iD14 MKII = +10 dBu, RODE AI-1 = +12 dBu
   bool calibrateToModel =
       false;  // Apply (interfaceDbu - model.inputLevelDbu) when metadata exists
-  float inputGainDb = 0.0f;       // -12 .. +24 dB
+  float inputGainDb = 0.0f;       // -36 .. +24 dB
   float masterGainLinear = 1.0f;  // Guitar output mix level (0.0 .. 1.5)
   AuditionSource auditionSource = AuditionSource::LiveInput;
   bool recordDI = false;
@@ -131,6 +131,7 @@ struct AmpMetersSnapshot {
   bool limiterActive = false;
   float recordedDISeconds = 0.0f;
   bool isRecordingDI = false;
+  float rawInputPeakLinear = 0.0f;
 };
 
 struct TunerReading {

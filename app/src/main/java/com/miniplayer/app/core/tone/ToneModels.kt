@@ -508,6 +508,34 @@ data class TonePreset(
     }
 }
 
+/**
+ * Selectable Android AAudio input capture preset.
+ * OEM USB audio HALs can apply wildly different mic-gain / AGC curves depending on the
+ * AudioSource / AAudioInputPreset; letting the guitarist switch presets (defaulting to [AUTO])
+ * allows bypassing hot OEM capture paths without touching hardware gain knobs.
+ */
+@Serializable
+enum class AndroidInputPreset(
+    val wireName: String,
+    val aaudioValue: Int,
+    val shortLabel: String,
+) {
+    @SerialName("auto")
+    AUTO("auto", 0, "Auto"),
+
+    @SerialName("unprocessed")
+    UNPROCESSED("unprocessed", 9, "Unprocessed"),
+
+    @SerialName("generic")
+    GENERIC("generic", 1, "Generic"),
+
+    @SerialName("voicePerformance")
+    VOICE_PERFORMANCE("voicePerformance", 10, "Voice Perf"),
+
+    @SerialName("voiceRecognition")
+    VOICE_RECOGNITION("voiceRecognition", 6, "Voice Rec"),
+}
+
 /** Persisted global audio I/O & calibration settings for the guitar rig. */
 @Serializable
 data class ToneIOSettings(
@@ -520,6 +548,7 @@ data class ToneIOSettings(
     val guitarMixLevel: Float = 1.0f,   // 0.0 .. 1.5
     val backingMixLevel: Float = 0.85f, // 0.0 .. 1.5
     val allowSpeakerOverride: Boolean = false,
+    val inputPreset: AndroidInputPreset = AndroidInputPreset.AUTO,
 ) {
     fun withInterfacePreset(preset: AudioInterfacePreset): ToneIOSettings =
         if (preset == AudioInterfacePreset.CUSTOM) {
@@ -610,6 +639,7 @@ data class AudioRouteSummary(
 data class GuitarTelemetryState(
     val inputLevel: Float = 0f,
     val inputPeakDb: Float = AudioMeterMath.SILENCE_DB,
+    val rawInputPeakDb: Float = AudioMeterMath.SILENCE_DB,
     val inputClipped: Boolean = false,
     val outputLevel: Float = 0f,
     val outputPeakDb: Float = AudioMeterMath.SILENCE_DB,
@@ -626,6 +656,7 @@ data class GuitarTelemetryState(
         inputClipped: Boolean,
         limiterActive: Boolean,
         recordedDISeconds: Float,
+        rawInputPeak: Float = inputPeak,
     ): GuitarTelemetryState {
         val nextInDb = AudioMeterMath.decayedDb(inputPeakDb, inputPeak)
         val resolvedInDb = if (
@@ -635,6 +666,15 @@ data class GuitarTelemetryState(
             nextInDb
         } else {
             inputPeakDb
+        }
+        val nextRawInDb = AudioMeterMath.decayedDb(rawInputPeakDb, rawInputPeak)
+        val resolvedRawInDb = if (
+            abs(nextRawInDb - rawInputPeakDb) >= 0.2f ||
+            (nextRawInDb <= AudioMeterMath.SILENCE_DB && rawInputPeakDb != AudioMeterMath.SILENCE_DB)
+        ) {
+            nextRawInDb
+        } else {
+            rawInputPeakDb
         }
         val nextIn = AudioMeterMath.normalizedLevelFromDb(resolvedInDb)
         val resolvedIn = if (abs(nextIn - inputLevel) >= 0.004f || (nextIn == 0f && inputLevel != 0f)) {
@@ -671,6 +711,7 @@ data class GuitarTelemetryState(
         return copy(
             inputLevel = resolvedIn,
             inputPeakDb = resolvedInDb,
+            rawInputPeakDb = resolvedRawInDb,
             inputClipped = inputClipped,
             outputLevel = resolvedOut,
             outputPeakDb = resolvedOutDb,
@@ -697,6 +738,7 @@ data class GuitarTelemetryState(
     fun resetLiveMeters(): GuitarTelemetryState = copy(
         inputLevel = 0f,
         inputPeakDb = AudioMeterMath.SILENCE_DB,
+        rawInputPeakDb = AudioMeterMath.SILENCE_DB,
         outputLevel = 0f,
         outputPeakDb = AudioMeterMath.SILENCE_DB,
         tunerValid = false,

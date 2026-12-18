@@ -146,6 +146,12 @@ class GuitarRigController(
     private var activeStreamLiveInput: Boolean? = null
     private var activeStreamInputDeviceId: Int = 0
     private var activeStreamOutputDeviceId: Int = 0
+    private var activeStreamInputPreset: Int = 0
+    @Volatile private var diagWindowRawInPeak: Float = 0f
+    @Volatile private var diagWindowInPeak: Float = 0f
+    @Volatile private var diagWindowOutPeak: Float = 0f
+    @Volatile private var diagWindowInClip: Boolean = false
+    @Volatile private var diagWindowLimHit: Boolean = false
     private var routeDebounceJob: Job? = null
     private var meterLoopJob: Job? = null
     private var tunerInFlight: Boolean = false
@@ -1014,15 +1020,21 @@ class GuitarRigController(
         _uiState.update { it.copy(ioSettings = updated) }
         playbackPort?.setBackingVolume(updated.backingMixLevel)
         pushDSPParams()
-        if (old.bufferFrames != updated.bufferFrames || old.allowSpeakerOverride != updated.allowSpeakerOverride) {
+        val streamConfigChanged = old.bufferFrames != updated.bufferFrames ||
+            old.allowSpeakerOverride != updated.allowSpeakerOverride ||
+            old.inputPreset != updated.inputPreset
+        if (streamConfigChanged) {
             AppDiagLog.log(
                 AppDiagLog.TAG_GUITAR,
-                "ioSettingsChanged buf=${updated.bufferFrames}f allowSpk=${updated.allowSpeakerOverride} iface=${updated.interfacePreset.wireName} inCh=${updated.inputChannel} live=${_uiState.value.liveMonitorEnabled}",
+                "ioSettingsChanged buf=${updated.bufferFrames}f allowSpk=${updated.allowSpeakerOverride} " +
+                    "inPreset=${updated.inputPreset.wireName} iface=${updated.interfacePreset.wireName} " +
+                    "inCh=${updated.inputChannel} inGainDb=${String.format(Locale.US, "%.1f", updated.inputGainDb)} " +
+                    "live=${_uiState.value.liveMonitorEnabled}",
             )
         }
-        if (_uiState.value.liveMonitorEnabled &&
-            (old.bufferFrames != updated.bufferFrames || old.allowSpeakerOverride != updated.allowSpeakerOverride)
-        ) {
+        val curState = _uiState.value
+        val needsLiveInput = curState.liveMonitorEnabled || curState.isRecordingDI || curState.tunerVisible
+        if (needsLiveInput && streamConfigChanged) {
             scope.launch { engageLiveStream(forceRebuild = true) }
         }
     }
@@ -1278,12 +1290,14 @@ class GuitarRigController(
         val route = _uiState.value.routeSummary
         val bufFrames = _uiState.value.ioSettings.bufferFrames
         val reqInCh = route.inputChannelCount.coerceIn(1, 16)
+        val reqInPreset = _uiState.value.ioSettings.inputPreset.aaudioValue
         val alreadyRunningSame = !forceRebuild &&
             activeStreamLiveInput == true &&
             ampEngine.isAudioStreamRunning() &&
             !ampEngine.isAudioStreamDisconnected() &&
             activeStreamInputDeviceId == route.inputDeviceId &&
-            activeStreamOutputDeviceId == route.outputDeviceId
+            activeStreamOutputDeviceId == route.outputDeviceId &&
+            activeStreamInputPreset == reqInPreset
 
         if (alreadyRunningSame) {
             startMeterLoopIfNeeded()
@@ -1298,6 +1312,7 @@ class GuitarRigController(
                 outputDeviceId = route.outputDeviceId,
                 bufferFrames = bufFrames,
                 requestedInputChannels = reqInCh,
+                requestedInputPreset = reqInPreset,
             )
         }
 
@@ -1305,6 +1320,7 @@ class GuitarRigController(
             activeStreamLiveInput = true
             activeStreamInputDeviceId = route.inputDeviceId
             activeStreamOutputDeviceId = route.outputDeviceId
+            activeStreamInputPreset = reqInPreset
             refreshAudioRoute(autoRecognizeInterface = false, status = status)
             reloadAssetsIfSampleRateChanged(status.sampleRate.toDouble())
             startMeterLoopIfNeeded()
@@ -1676,6 +1692,11 @@ class GuitarRigController(
 
     private fun stopMeterLoop() {
         flushRenderTelemetryIfNeeded(force = true, reason = "stopTimer")
+        diagWindowRawInPeak = 0f
+        diagWindowInPeak = 0f
+        diagWindowOutPeak = 0f
+        diagWindowInClip = false
+        diagWindowLimHit = false
         meterLoopJob?.cancel()
         meterLoopJob = null
         lastMeterTickMs = 0L
@@ -1705,8 +1726,13 @@ class GuitarRigController(
 
         val s = _uiState.value
         val shouldPublishUI = isMeterUIVisible || s.tunerVisible || s.isRecordingDI
+        val m = ampEngine.readMeters(resetClip = false)
+        if (m.rawInputPeakLinear > diagWindowRawInPeak) diagWindowRawInPeak = m.rawInputPeakLinear
+        if (m.inputPeakLinear > diagWindowInPeak) diagWindowInPeak = m.inputPeakLinear
+        if (m.outputPeakLinear > diagWindowOutPeak) diagWindowOutPeak = m.outputPeakLinear
+        if (m.inputClipped) diagWindowInClip = true
+        if (m.limiterActive) diagWindowLimHit = true
         if (shouldPublishUI) {
-            val m = ampEngine.readMeters(resetClip = false)
             _telemetry.update {
                 it.withAppliedMeters(
                     inputPeak = m.inputPeakLinear,
@@ -1714,6 +1740,7 @@ class GuitarRigController(
                     inputClipped = m.inputClipped,
                     limiterActive = m.limiterActive,
                     recordedDISeconds = m.recordedDISeconds,
+                    rawInputPeak = m.rawInputPeakLinear,
                 )
             }
             if (s.isRecordingDI && !m.isRecordingDI && m.recordedDISeconds >= 14.9f) {
@@ -1783,7 +1810,18 @@ class GuitarRigController(
             reason = reason,
             mode = mode,
             isPlaying = playbackPort?.playbackSnapshot?.value?.isPlaying ?: false,
+            inputGainDb = _uiState.value.ioSettings.inputGainDb,
+            rawInPeakLinear = diagWindowRawInPeak,
+            inPeakLinear = diagWindowInPeak,
+            outPeakLinear = diagWindowOutPeak,
+            inClip = diagWindowInClip,
+            limHit = diagWindowLimHit,
         )
+        diagWindowRawInPeak = 0f
+        diagWindowInPeak = 0f
+        diagWindowOutPeak = 0f
+        diagWindowInClip = false
+        diagWindowLimHit = false
         AppDiagLog.log(tag, line)
     }
 
@@ -1794,13 +1832,17 @@ class GuitarRigController(
         val status = ampEngine.getAudioStatus()
         val perf = ampEngine.peekRenderTelemetry()
         val lines = ArrayList<String>(3)
+        val tel = _telemetry.value
         lines.add(
-            "AudioRoute: in=\"${s.routeSummary.inputName}\"(id=${s.routeSummary.inputDeviceId},ch=${s.routeSummary.inputChannelCount}) " +
+            "AudioRoute: in=\"${s.routeSummary.inputName}\"(id=${s.routeSummary.inputDeviceId},actualId=${status.inputDeviceIdActual},ch=${s.routeSummary.inputChannelCount}) " +
                 "out=\"${s.routeSummary.outputName}\"(id=${s.routeSummary.outputDeviceId}) usb=${s.routeSummary.isUSBInterface} " +
                 "wired=${s.routeSummary.isWiredSafeOutput} sr=${s.routeSummary.sampleRateHz.toInt()} " +
                 "rtl=${String.format(Locale.US, "%.1f", s.routeSummary.roundTripLatencyMs)}ms " +
                 "perfMode=${if (status.outputLowLatency) "LOW_LATENCY" else "NONE"} " +
                 "sharing=in:${if (status.inputSharingExclusive) "EXCL" else "SHARED"},out:${if (status.outputSharingExclusive) "EXCL" else "SHARED"} " +
+                "inPreset=${status.inputPresetLabel}(req=${s.ioSettings.inputPreset.wireName}) " +
+                "inFmt=${status.inputFormatLabel}(hw=${status.inputHardwareFormatLabel}) " +
+                "adpf=${if (status.adpfActive) 1 else 0} " +
                 "burst=in:${status.inputBurstFrames},out:${status.outputBurstFrames} " +
                 "xruns=in:${status.inputXRuns},out:${status.outputXRuns} underruns=${status.ringUnderruns} overruns=${status.ringOverruns}",
         )
@@ -1815,7 +1857,11 @@ class GuitarRigController(
         }
         lines.add(
             "GuitarRig: live=${s.liveMonitorEnabled} audition=${s.auditionMode.wireName} tuner=${s.tunerVisible} " +
-                "reqBuf=${s.ioSettings.bufferFrames}f preset=\"${p.name}\" " +
+                "reqBuf=${s.ioSettings.bufferFrames}f inGainDb=${String.format(Locale.US, "%.1f", s.ioSettings.inputGainDb)} " +
+                "calToModel=${s.ioSettings.calibrateToModel} dbu=${String.format(Locale.US, "%.1f", s.ioSettings.interfaceDbu)} " +
+                "rawInDb=${AudioMeterMath.formatDb(tel.rawInputPeakDb)} inDb=${AudioMeterMath.formatDb(tel.inputPeakDb)} " +
+                "outDb=${AudioMeterMath.formatDb(tel.outputPeakDb)} inClip=${if (tel.inputClipped) 1 else 0} lim=${if (tel.limiterActive) 1 else 0} " +
+                "preset=\"${p.name}\" " +
                 "drive=${if (p.driveEnabled) pedalLabel else "off"} " +
                 "amp=${if (p.ampEnabled) ampLabel else "off"} " +
                 "ir=${if (p.cabEnabled) (p.cabIrAssetId ?: "none") else "off"}",
@@ -2228,6 +2274,12 @@ class GuitarRigController(
             reason: String,
             mode: String,
             isPlaying: Boolean,
+            inputGainDb: Float = 0f,
+            rawInPeakLinear: Float = 0f,
+            inPeakLinear: Float = 0f,
+            outPeakLinear: Float = 0f,
+            inClip: Boolean = false,
+            limHit: Boolean = false,
         ): String {
             val cb = max(1L, t.callbackCount)
             val avgUs = (t.renderTotalNs / cb) / 1000L
@@ -2241,13 +2293,19 @@ class GuitarRigController(
             val gapMaxUs = t.maxCallbackGapNs / 1000L
             val sr = if (t.sampleRate > 1000.0) t.sampleRate else 48_000.0
             val budgetUs = if (t.lastFrames > 0) ((t.lastFrames.toDouble() / sr) * 1_000_000.0).roundToInt() else 0
-            return "why=$reason mode=$mode opt=${if (t.dspOptimized) 1 else 0} play=${if (isPlaying) 1 else 0} " +
+            val rawInDbStr = AudioMeterMath.formatDb(AudioMeterMath.linearToDb(rawInPeakLinear))
+            val inDbStr = AudioMeterMath.formatDb(AudioMeterMath.linearToDb(inPeakLinear))
+            val outDbStr = AudioMeterMath.formatDb(AudioMeterMath.linearToDb(outPeakLinear))
+            return "why=$reason mode=$mode opt=${if (t.dspOptimized) 1 else 0} adpf=${if (status.adpfActive) 1 else 0} " +
+                "play=${if (isPlaying) 1 else 0} " +
                 "perfMode=${if (status.outputLowLatency) "LOW_LATENCY" else "NONE"} " +
                 "sharingMode=in:${if (status.inputSharingExclusive) "EXCL" else "SHARED"},out:${if (status.outputSharingExclusive) "EXCL" else "SHARED"} " +
+                "inPreset=${status.inputPresetLabel} inFmt=${status.inputFormatLabel}(hw=${status.inputHardwareFormatLabel}) " +
                 "burstFrames=in:${status.inputBurstFrames},out:${status.outputBurstFrames} " +
                 "sr=${sr.toInt()} cb=${t.callbackCount} frames=${t.minFrames}..${t.maxFrames} budgetUs=$budgetUs " +
                 "renderAvgUs=$avgUs renderMaxUs=$maxUs pullAvgUs=$pullAvgUs pullMaxUs=$pullMaxUs procMaxUs=$procMaxUs " +
                 "stageMaxUs(pedal=$pedalUs,amp=$ampUs,cab=$cabUs) " +
+                "inGainDb=${String.format(Locale.US, "%.1f", inputGainDb)} levels(rawIn=$rawInDbStr,in=$inDbStr,out=$outDbStr,clip=${if (inClip) 1 else 0},lim=${if (limHit) 1 else 0}) " +
                 "xruns=in:${status.inputXRuns},out:${status.outputXRuns} underruns=${status.ringUnderruns} " +
                 "overruns=${t.overrunCount} near=${t.nearOverrunCount} lateGaps=${t.lateGapCount} maxGapUs=$gapMaxUs " +
                 "pullErr=${t.pullErrorCount}(${t.lastPullStatus}) xfade=${t.xfadeCallbacks} " +

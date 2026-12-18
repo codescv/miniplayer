@@ -28,6 +28,7 @@
 
 #include "../AmpSignalChain.h"
 #include "../NamModelEngine.h"
+#include "../PcmInputConvert.h"
 #include "../StereoSpscRingBuffer.h"
 
 namespace fs = std::filesystem;
@@ -837,6 +838,72 @@ void testRenderTelemetryRecordsAndDrains() {
   CHECK(chain.peekRenderTelemetry().lifetimeCallbacks == 0);
 }
 
+void testPcmInputConvertersAllFormatsAndChannelLayouts() {
+  float outL[4] = {};
+  float outR[4] = {};
+
+  // 1. PCM_FLOAT mono + stereo with frameOffset
+  const float fMono[4] = {-0.5f, 0.25f, 0.75f, -1.0f};
+  CHECK(deinterleaveInputToStereoFloat(InputSampleFormat::PcmFloat, fMono, 1, 2, 1, outL, outR));
+  CHECK(std::fabs(outL[0] - 0.25f) < 1e-6f && std::fabs(outR[0] - 0.25f) < 1e-6f);
+  CHECK(std::fabs(outL[1] - 0.75f) < 1e-6f && std::fabs(outR[1] - 0.75f) < 1e-6f);
+
+  const float fQuad[8] = {0.1f, -0.2f, 0.9f, 0.9f, -0.4f, 0.6f, 0.8f, 0.8f};
+  CHECK(deinterleaveInputToStereoFloat(InputSampleFormat::PcmFloat, fQuad, 0, 2, 4, outL, outR));
+  CHECK(std::fabs(outL[0] - 0.1f) < 1e-6f && std::fabs(outR[0] - (-0.2f)) < 1e-6f);
+  CHECK(std::fabs(outL[1] - (-0.4f)) < 1e-6f && std::fabs(outR[1] - 0.6f) < 1e-6f);
+
+  // 2. PCM_I16 stereo
+  const int16_t i16Stereo[6] = {0, 0, 16384, -32768, -16384, 32767};
+  CHECK(deinterleaveInputToStereoFloat(InputSampleFormat::PcmI16, i16Stereo, 1, 2, 2, outL, outR));
+  CHECK(std::fabs(outL[0] - 0.5f) < 1e-5f && std::fabs(outR[0] - (-1.0f)) < 1e-5f);
+  CHECK(std::fabs(outL[1] - (-0.5f)) < 1e-5f && std::fabs(outR[1] - (32767.0f / 32768.0f)) < 1e-5f);
+
+  // 3. PCM_I24_PACKED little-endian mono (+0.5 = 0x400000, -1.0 = 0x800000, -0.5 = 0xC00000)
+  const uint8_t i24Mono[9] = {
+      0x00, 0x00, 0x40,  // +0.5
+      0x00, 0x00, 0x80,  // -1.0
+      0x00, 0x00, 0xC0,  // -0.5
+  };
+  CHECK(deinterleaveInputToStereoFloat(InputSampleFormat::PcmI24Packed, i24Mono, 0, 3, 1, outL, outR));
+  CHECK(std::fabs(outL[0] - 0.5f) < 1e-6f && std::fabs(outR[0] - 0.5f) < 1e-6f);
+  CHECK(std::fabs(outL[1] - (-1.0f)) < 1e-6f && std::fabs(outR[1] - (-1.0f)) < 1e-6f);
+  CHECK(std::fabs(outL[2] - (-0.5f)) < 1e-6f && std::fabs(outR[2] - (-0.5f)) < 1e-6f);
+
+  // 4. PCM_I32 stereo
+  const int32_t i32Stereo[4] = {1073741824, -1073741824, INT32_MIN, 0};
+  CHECK(deinterleaveInputToStereoFloat(InputSampleFormat::PcmI32, i32Stereo, 0, 2, 2, outL, outR));
+  CHECK(std::fabs(outL[0] - 0.5f) < 1e-6f && std::fabs(outR[0] - (-0.5f)) < 1e-6f);
+  CHECK(std::fabs(outL[1] - (-1.0f)) < 1e-6f && std::fabs(outR[1]) < 1e-6f);
+
+  // 5. Invalid args / Unspecified rejected safely
+  CHECK(!deinterleaveInputToStereoFloat(InputSampleFormat::Unspecified, fMono, 0, 2, 1, outL, outR));
+  CHECK(!deinterleaveInputToStereoFloat(InputSampleFormat::PcmFloat, nullptr, 0, 2, 1, outL, outR));
+  CHECK(!deinterleaveInputToStereoFloat(InputSampleFormat::PcmFloat, fMono, -1, 2, 1, outL, outR));
+}
+
+void testRawInputPeakTracksPreTrimSignal() {
+  AmpSignalChain chain(48000.0, 256);
+  AmpChainParams p;
+  p.monitorEnabled = true;
+  p.auditionSource = AuditionSource::LiveInput;
+  p.gateEnabled = false;
+  p.ampEnabled = false;
+  p.cabEnabled = false;
+  p.eqEnabled = false;
+  p.spaceEnabled = false;
+  p.inputGainDb = -18.0f;  // -18 dB pad (~0.1259 linear)
+  chain.updateParams(p);
+
+  std::vector<float> inL(256, 0.8f), inR(256, 0.8f), outL(256, 0.0f), outR(256, 0.0f);
+  chain.processStereo(inL.data(), inR.data(), outL.data(), outR.data(), 256);
+  const auto m = chain.readMeters(false);
+  CHECK(std::fabs(m.rawInputPeakLinear - 0.8f) < 1e-4f);
+  const float expectedTrimmed = 0.8f * std::pow(10.0f, -18.0f / 20.0f);
+  CHECK(std::fabs(m.inputPeakLinear - expectedTrimmed) < 1e-3f);
+  CHECK(!m.inputClipped);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -862,6 +929,9 @@ int main(int argc, char** argv) {
   runTest("StereoSpscRingBuffer priming/transfer/underrun/drift", testRingBufferPrimingTransferUnderrunAndDrift);
   runTest("StereoSpscRingBuffer threaded SPSC stress", testRingBufferThreadedSpscStress);
   runTest("Render telemetry record/drain/reset", testRenderTelemetryRecordsAndDrains);
+  runTest("PCM input converters (FLOAT/I32/I24/I16 x mono/stereo/quad)",
+          testPcmInputConvertersAllFormatsAndChannelLayouts);
+  runTest("Raw input peak tracks pre-trim signal", testRawInputPeakTracksPreTrimSignal);
 
   std::printf("\n%d tests, %d passed, %d failed | %d checks, %d failed\n", gTests,
               gTests - gTestFailures, gTestFailures, gChecks, gFailures);

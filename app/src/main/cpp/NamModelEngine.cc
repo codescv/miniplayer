@@ -376,13 +376,53 @@ inline void sgemmRowMajor(int M, int N, int K, float alpha,
                           std::span<const float> B, int ldb, float beta,
                           std::span<float> C, int ldc) {
   if (M <= 0 || N <= 0 || K <= 0) return;
-  // Portable scalar m -> k -> n axpy loop. `__restrict` lets Clang r27 -O3
-  // auto-vectorize the inner loop for BOTH arm64-v8a and armeabi-v7a (NEON)
-  // while sharing 100% of the executed code path with host x86_64 tests.
+  // 4-row register-blocked row-major SGEMM. Loading `bRow[n]` once across 4
+  // output rows cuts B-matrix memory traffic by 4x and lets Clang -O3 emit
+  // 4 independent ARM64 NEON / x86 SIMD FMA chains without aliasing hazards.
   const float* __restrict aBase = A.data();
   const float* __restrict bBase = B.data();
   float* __restrict cBase = C.data();
-  for (int m = 0; m < M; ++m) {
+  int m = 0;
+  for (; m + 3 < M; m += 4) {
+    float* __restrict c0 = cBase + static_cast<size_t>(m) * ldc;
+    float* __restrict c1 = cBase + static_cast<size_t>(m + 1) * ldc;
+    float* __restrict c2 = cBase + static_cast<size_t>(m + 2) * ldc;
+    float* __restrict c3 = cBase + static_cast<size_t>(m + 3) * ldc;
+    if (beta == 0.0f) {
+      for (int n = 0; n < N; ++n) {
+        c0[n] = 0.0f;
+        c1[n] = 0.0f;
+        c2[n] = 0.0f;
+        c3[n] = 0.0f;
+      }
+    } else if (beta != 1.0f) {
+      for (int n = 0; n < N; ++n) {
+        c0[n] *= beta;
+        c1[n] *= beta;
+        c2[n] *= beta;
+        c3[n] *= beta;
+      }
+    }
+    const float* __restrict a0 = aBase + static_cast<size_t>(m) * lda;
+    const float* __restrict a1 = aBase + static_cast<size_t>(m + 1) * lda;
+    const float* __restrict a2 = aBase + static_cast<size_t>(m + 2) * lda;
+    const float* __restrict a3 = aBase + static_cast<size_t>(m + 3) * lda;
+    for (int k = 0; k < K; ++k) {
+      const float a0k = alpha * a0[k];
+      const float a1k = alpha * a1[k];
+      const float a2k = alpha * a2[k];
+      const float a3k = alpha * a3[k];
+      const float* __restrict bRow = bBase + static_cast<size_t>(k) * ldb;
+      for (int n = 0; n < N; ++n) {
+        const float b = bRow[n];
+        c0[n] += a0k * b;
+        c1[n] += a1k * b;
+        c2[n] += a2k * b;
+        c3[n] += a3k * b;
+      }
+    }
+  }
+  for (; m < M; ++m) {
     float* __restrict cRow = cBase + static_cast<size_t>(m) * ldc;
     if (beta == 0.0f) {
       for (int n = 0; n < N; ++n) cRow[n] = 0.0f;
@@ -400,10 +440,34 @@ inline void sgemmRowMajor(int M, int N, int K, float alpha,
   }
 }
 
+/// Branchless, SIMD-auto-vectorizable Padé [9/8] rational approximation of
+/// `tanh(x)` with normalized coefficients. Max absolute error across all finite
+/// floats is < 7e-6 (-103 dB), odd-symmetric, monotonic, and saturates cleanly
+/// to [-1, 1] without calling libm `std::tanh`.
+inline float preciseFastTanh(float x) {
+  const float xc = x > 7.0f ? 7.0f : (x < -7.0f ? -7.0f : x);
+  const float x2 = xc * xc;
+  constexpr float kN1 = 4729725.0f / 34459425.0f;
+  constexpr float kN2 = 135135.0f / 34459425.0f;
+  constexpr float kN3 = 990.0f / 34459425.0f;
+  constexpr float kN4 = 1.0f / 34459425.0f;
+  constexpr float kD1 = 16216200.0f / 34459425.0f;
+  constexpr float kD2 = 945945.0f / 34459425.0f;
+  constexpr float kD3 = 13860.0f / 34459425.0f;
+  constexpr float kD4 = 45.0f / 34459425.0f;
+  const float num =
+      xc * (1.0f + x2 * (kN1 + x2 * (kN2 + x2 * (kN3 + x2 * kN4))));
+  const float den =
+      1.0f + x2 * (kD1 + x2 * (kD2 + x2 * (kD3 + x2 * kD4)));
+  const float y = num / den;
+  return y > 1.0f ? 1.0f : (y < -1.0f ? -1.0f : y);
+}
+
 inline void vectorTanhInPlace(std::span<float> data) {
-  int count = static_cast<int>(data.size());
+  const int count = static_cast<int>(data.size());
   if (count <= 0) return;
-  for (int i = 0; i < count; ++i) data[i] = std::tanh(data[i]);
+  float* __restrict p = data.data();
+  for (int i = 0; i < count; ++i) p[i] = preciseFastTanh(p[i]);
 }
 
 inline float fastTanh(float x) {
@@ -413,7 +477,9 @@ inline float fastTanh(float x) {
   return x * (27.0f + x2) / (27.0f + 9.0f * x2);
 }
 
-inline float sigmoidf(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+inline float sigmoidf(float x) {
+  return 0.5f + 0.5f * preciseFastTanh(0.5f * x);
+}
 
 // MARK: - Activations
 
@@ -1727,11 +1793,11 @@ class LstmModel final : public NamModel {
         for (int j = 0; j < H; ++j) {
           const float ig = sigmoidf(cell.gates[j]);
           const float fg = sigmoidf(cell.gates[H + j]);
-          const float gg = std::tanh(cell.gates[2 * H + j]);
+          const float gg = preciseFastTanh(cell.gates[2 * H + j]);
           const float og = sigmoidf(cell.gates[3 * H + j]);
           const float nc = fg * cell.c[j] + ig * gg;
           cell.c[j] = nc;
-          cell.h[j] = og * std::tanh(nc);
+          cell.h[j] = og * preciseFastTanh(nc);
         }
       }
       const auto& lastH = cells_.back().h;

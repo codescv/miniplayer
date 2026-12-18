@@ -1342,6 +1342,7 @@ struct AmpSignalChain::Impl {
   std::atomic<uint32_t> tunerWritePos{0};
 
   // Atomic meters
+  std::atomic<float> rawInPeak{0.0f};
   std::atomic<float> inPeak{0.0f};
   std::atomic<float> inRms{0.0f};
   std::atomic<bool> inClip{false};
@@ -1874,6 +1875,7 @@ void AmpSignalChain::processStereo(const float* inL, const float* inR,
       scratch[i] = s;
       rawLivePeak = std::max(rawLivePeak, std::fabs(s));
     }
+    atomicMaxFloat(impl_->rawInPeak, rawLivePeak);
 
     // Feed chromatic tuner ring buffer with pure dry guitar input.
     uint32_t wp = impl_->tunerWritePos.load(std::memory_order_relaxed);
@@ -2580,6 +2582,8 @@ AmpMetersSnapshot AmpSignalChain::readMeters(bool resetClip) {
                                std::memory_order_relaxed)) /
                            static_cast<float>(curSr > 1000.0 ? curSr : 48000.0);
   snap.isRecordingDI = impl_->recordingNow.load(std::memory_order_relaxed);
+  snap.rawInputPeakLinear =
+      impl_->rawInPeak.exchange(0.0f, std::memory_order_relaxed);
   return snap;
 }
 

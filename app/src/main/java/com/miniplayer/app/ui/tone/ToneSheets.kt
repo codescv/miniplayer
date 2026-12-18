@@ -80,6 +80,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.miniplayer.app.core.tone.AndroidInputPreset
 import com.miniplayer.app.core.tone.AudioInterfacePreset
 import com.miniplayer.app.core.tone.GuitarRigController
 import com.miniplayer.app.core.tone.ToneAssetDescriptor
@@ -93,7 +94,10 @@ import com.miniplayer.app.ui.LocalResolvedLanguage
 import com.miniplayer.app.ui.components.ToneAssetArtwork
 import com.miniplayer.app.ui.theme.tnum
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 // MARK: - 1. Tabbed Tone Preset Picker Sheet (Built-in Read-Only vs Custom Editable)
@@ -1086,8 +1090,12 @@ fun AudioRouteCalibrationSheet(
 
     val route = state.routeSummary
     val io = state.ioSettings
-    val nativeStatus = remember(state.liveMonitorEnabled, state.routeSummary, io.bufferFrames) {
-        controller.ampEngine.getAudioStatus()
+    var nativeStatus by remember { mutableStateOf(controller.ampEngine.getAudioStatus()) }
+    LaunchedEffect(state.liveMonitorEnabled, state.routeSummary, io.bufferFrames, io.inputPreset) {
+        while (isActive) {
+            nativeStatus = controller.ampEngine.getAudioStatus()
+            delay(500L)
+        }
     }
 
     ModalBottomSheet(
@@ -1201,6 +1209,27 @@ fun AudioRouteCalibrationSheet(
                         style = MaterialTheme.typography.labelSmall.tnum(),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (nativeStatus.running) {
+                        val fmtText = if (
+                            nativeStatus.inputHardwareFormat > 0 &&
+                            nativeStatus.inputHardwareFormat != nativeStatus.inputFormatActual
+                        ) {
+                            "${nativeStatus.inputFormatLabel}(hw:${nativeStatus.inputHardwareFormatLabel})"
+                        } else {
+                            nativeStatus.inputFormatLabel
+                        }
+                        val adpfText = if (nativeStatus.adpfActive) "ADPF ON" else "ADPF --"
+                        Text(
+                            text = s.fmt(
+                                s.toneIoCaptureDetailTpl,
+                                nativeStatus.inputPresetLabel,
+                                fmtText,
+                                adpfText,
+                            ),
+                            style = MaterialTheme.typography.labelSmall.tnum(),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
 
@@ -1396,6 +1425,33 @@ fun AudioRouteCalibrationSheet(
                             }
                         }
                     }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    Text(
+                        text = s.toneIoInputPresetHeader,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AndroidInputPreset.entries.forEach { preset ->
+                            ToneChipPill(
+                                text = preset.shortLabel,
+                                active = io.inputPreset == preset,
+                                onClick = { controller.updateIOSettings { it.copy(inputPreset = preset) } },
+                            )
+                        }
+                    }
+                    Text(
+                        text = s.toneIoInputPresetHint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
 
@@ -1425,12 +1481,46 @@ fun AudioRouteCalibrationSheet(
                         title = s.toneInputTrim,
                         valueText = String.format(Locale.US, "%+.1f dB", io.inputGainDb),
                         value = io.inputGainDb,
-                        valueRange = -12f..12f,
+                        valueRange = -30f..18f,
                         onValueChange = { v ->
                             val stepped = (v * 2f).roundToInt() / 2f
                             controller.updateIOSettings { it.copy(inputGainDb = stepped) }
                         },
                     )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = s.toneIoInputPadHeader,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(-24f, -18f, -12f, -6f, 0f).forEach { padDb ->
+                                val active = abs(io.inputGainDb - padDb) < 0.25f
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (active) ToneAccent.Coral else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(CircleShape)
+                                        .clickable { controller.updateIOSettings { it.copy(inputGainDb = padDb) } },
+                                ) {
+                                    Text(
+                                        text = if (padDb == 0f) "0 dB" else "${padDb.toInt()}",
+                                        style = MaterialTheme.typography.labelMedium.tnum(),
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                                        color = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 7.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 

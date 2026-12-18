@@ -10,7 +10,10 @@
 #include <string>
 
 #include "AmpSignalChain.h"
+#include "PcmInputConvert.h"
 #include "StereoSpscRingBuffer.h"
+
+struct APerformanceHintSession;
 
 namespace miniplayer::amp {
 
@@ -36,13 +39,22 @@ struct AndroidAudioStatus {
   double estimatedRoundTripLatencyMs = 0.0;
   int32_t errorCode = 0;
   std::string errorMessage;
+  int32_t inputDeviceIdActual = 0;
+  int32_t inputFormatActual = 0;
+  int32_t inputHardwareFormat = 0;
+  bool adpfActive = false;
 };
 
 /// Direct NDK AAudio host for `AmpSignalChain`:
 ///   * Live full-duplex: SHARED + LOW_LATENCY output (opened FIRST at the
-///     device-native rate) + input locked to that rate (EXCLUSIVE -> SHARED,
-///     UNPROCESSED -> VOICE_PERFORMANCE -> VOICE_RECOGNITION -> default preset
-///     ladder, stereo -> mono fallback) bridged by a lock-free SPSC ring.
+///     device-native rate) + input locked to that rate (hardware-native
+///     EXCLUSIVE MMAP first across FLOAT/I32/I24/I16 -> SHARED fallback,
+///     honoring requested preset or UNPROCESSED -> GENERIC -> VOICE_PERFORMANCE
+///     -> VOICE_RECOGNITION -> default ladder, exact device ID verification)
+///     bridged by a lock-free SPSC ring.
+///   * ADPF (`APerformanceHintSession`, API 33+) bound to the output RT thread
+///     so DVFS keeps the audio callback on a high-clock core under dual-NAM
+///     loads.
 ///   * Offline DI audition: output-only stream (no mic permission needed).
 /// RT callbacks are strictly allocation-free and lock-free and process in
 /// chunks of at most `kMaxDspBlockFrames`.
@@ -57,9 +69,13 @@ class AndroidAudioEngine {
   AndroidAudioEngine& operator=(const AndroidAudioEngine&) = delete;
 
   /// Opens + prepares + starts streams. Any running streams are stopped first.
+  /// `requestedInputPreset`: 0 = Auto ladder, or an explicit
+  /// `AAUDIO_INPUT_PRESET_*` constant (e.g. 9=UNPROCESSED, 1=GENERIC,
+  /// 10=VOICE_PERFORMANCE, 6=VOICE_RECOGNITION).
   AndroidAudioStatus start(bool liveInput, int32_t inputDeviceId,
                            int32_t outputDeviceId, int32_t bufferFrames,
-                           int32_t requestedInputChannels);
+                           int32_t requestedInputChannels,
+                           int32_t requestedInputPreset = 0);
   void stop();
 
   bool isRunning() const { return running_.load(std::memory_order_acquire); }
@@ -91,11 +107,12 @@ class AndroidAudioEngine {
                             aaudio_result_t error);
 
   aaudio_data_callback_result_t onOutput(float* out, int32_t numFrames);
-  aaudio_data_callback_result_t onInput(const float* in, int32_t numFrames);
+  aaudio_data_callback_result_t onInput(const void* in, int32_t numFrames);
 
   aaudio_result_t openOutput(int32_t deviceId, int32_t bufferFrames);
   aaudio_result_t openInput(int32_t deviceId, int32_t sampleRate,
-                            int32_t requestedChannels);
+                            int32_t requestedChannels,
+                            int32_t requestedPreset);
   void closeStreamsLocked();
   AndroidAudioStatus buildStatusLocked();
 
@@ -114,7 +131,18 @@ class AndroidAudioEngine {
   int32_t outChannels_ = 2;
   int32_t inChannels_ = 0;
   int32_t inputPresetActual_ = 0;
+  int32_t inputDeviceIdActual_ = 0;
+  InputSampleFormat inputFormat_ = InputSampleFormat::PcmFloat;
+  int32_t inputFormatActual_ = 0;
+  int32_t inputHardwareFormat_ = 0;
   std::string lastErrorMessage_;
+
+  // ADPF session (created on first outputCallback, closed in closeStreamsLocked
+  // strictly AFTER outStream_ is closed).
+  APerformanceHintSession* adpfSession_ = nullptr;
+  int64_t adpfTargetNs_ = 0;
+  std::atomic<bool> adpfAttempted_{false};
+  std::atomic<bool> adpfActive_{false};
 
   // Output-thread-owned state.
   uint64_t lastCallbackNs_ = 0;
