@@ -20,6 +20,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+import kotlin.math.tanh
 
 /**
  * Always-active 16-bit PCM [AudioProcessor] combining:
@@ -48,6 +49,9 @@ class RealTimeSonicAudioProcessor : AudioProcessor {
 
     @Volatile
     private var targetStemMix: StemMixConfig = StemMixConfig()
+
+    @Volatile
+    private var backingGain: Float = 1.0f
 
     @Volatile
     private var activeStemsCache: StemSeparatedTrackCache? = null
@@ -81,6 +85,9 @@ class RealTimeSonicAudioProcessor : AudioProcessor {
     val currentStemMix: StemMixConfig
         get() = targetStemMix
 
+    val currentBackingGain: Float
+        get() = backingGain
+
     val currentAppliedSpeed: Float
         get() = appliedSpeed
 
@@ -111,6 +118,10 @@ class RealTimeSonicAudioProcessor : AudioProcessor {
 
     fun setStemMix(stemMix: StemMixConfig) {
         targetStemMix = stemMix.sanitized()
+    }
+
+    fun setBackingGain(gain: Float) {
+        backingGain = if (gain.isFinite()) gain.coerceIn(MIN_BACKING_GAIN, MAX_BACKING_GAIN) else 1.0f
     }
 
     fun setSeparatedStemsContext(
@@ -155,6 +166,8 @@ class RealTimeSonicAudioProcessor : AudioProcessor {
 
         val s = targetSpeed.coerceIn(MIN_SPEED, MAX_SPEED)
         val p = targetPitch.coerceIn(MIN_PITCH, MAX_PITCH)
+        val gain = backingGain.coerceIn(MIN_BACKING_GAIN, MAX_BACKING_GAIN)
+        val isUnityBackingGain = abs(gain - 1.0f) < IDENTITY_EPSILON
         val stemMix = targetStemMix
         val cache = activeStemsCache
         if (cache !== lastBoundCacheRef) {
@@ -249,6 +262,9 @@ class RealTimeSonicAudioProcessor : AudioProcessor {
             }
             out.put(effectiveInput)
             out.flip()
+            if (!isUnityBackingGain) {
+                applyBackingGainInPlace(out, carryBytes, gain)
+            }
             currentOutput = out
             existingDelegate?.reset()
             return
@@ -289,6 +305,9 @@ class RealTimeSonicAudioProcessor : AudioProcessor {
         if (sonicTailBytes > 0) out.put(drainedTail)
         if (sonicCurBytes > 0) out.put(sonicCurrentOut)
         out.flip()
+        if (!isUnityBackingGain) {
+            applyBackingGainInPlace(out, carryBytes, gain)
+        }
         currentOutput = out
     }
 
@@ -553,6 +572,37 @@ class RealTimeSonicAudioProcessor : AudioProcessor {
         stemAlignedOnSilence = false
     }
 
+    private fun applyBackingGainInPlace(buffer: ByteBuffer, startByteOffset: Int, gain: Float) {
+        val totalBytes = buffer.limit()
+        if (startByteOffset >= totalBytes) return
+        val slice = buffer.duplicate().order(ByteOrder.nativeOrder())
+        slice.position(startByteOffset)
+        slice.limit(totalBytes)
+        val shorts = slice.asShortBuffer()
+        val count = shorts.remaining()
+        if (gain <= 0.0001f) {
+            for (i in 0 until count) {
+                shorts.put(i, 0)
+            }
+            return
+        }
+        val softKnee = 0.92f
+        val headroom = 1.0f - softKnee - 0.0001f
+        for (i in 0 until count) {
+            val raw = shorts.get(i).toFloat() / 32768.0f
+            val scaled = raw * gain
+            val limited = if (gain > 1.0f && abs(scaled) > softKnee) {
+                val sign = if (scaled >= 0f) 1.0f else -1.0f
+                val excess = abs(scaled) - softKnee
+                sign * (softKnee + headroom * tanh((excess / headroom).toDouble()).toFloat())
+            } else {
+                scaled.coerceIn(-1.0f, 1.0f)
+            }
+            val outSample = (limited * 32767.0f).roundToInt().coerceIn(-32768, 32767).toShort()
+            shorts.put(i, outSample)
+        }
+    }
+
     private fun ensureStemInputBuffer(requiredBytes: Int): ByteBuffer {
         if (stemInputBuffer.capacity() < requiredBytes) {
             stemInputBuffer = ByteBuffer.allocateDirect(requiredBytes).order(ByteOrder.nativeOrder())
@@ -576,6 +626,8 @@ class RealTimeSonicAudioProcessor : AudioProcessor {
         const val MAX_SPEED = 2.0f
         const val MIN_PITCH = 0.5f
         const val MAX_PITCH = 2.0f
+        const val MIN_BACKING_GAIN = 0.0f
+        const val MAX_BACKING_GAIN = 1.5f
         const val IDENTITY_EPSILON = 0.0001f
         private const val MAX_CORR_INPUT_FRAMES = 2_048
     }

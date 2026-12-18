@@ -26,6 +26,10 @@ import com.miniplayer.app.core.i18n.AppStrings
 import com.miniplayer.app.core.metadata.DefaultMetadataEngine
 import com.miniplayer.app.core.metadata.SmartFilenameParser
 import com.miniplayer.app.core.model.*
+import com.miniplayer.app.core.tone.GuitarRigController
+import com.miniplayer.app.core.tone.GuitarRigHolder
+import com.miniplayer.app.core.tone.PlayerControllerGuitarPlaybackPort
+import com.miniplayer.app.core.tone.ToneNotice
 import com.miniplayer.app.core.update.DirectInstallAction
 import com.miniplayer.app.core.update.DirectInstallCoordinator
 import com.miniplayer.app.player.PlayerController
@@ -44,6 +48,7 @@ import kotlinx.coroutines.withContext
 enum class MainTab {
     LIBRARY,
     PLAYLISTS,
+    TONE,
 }
 
 sealed class UiUpdateState {
@@ -129,6 +134,10 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
             }
         },
     )
+
+    // Process-scoped Guitar Rig Controller (Amendment A4 — survives ViewModel.onCleared())
+    val guitarRigController: GuitarRigController = GuitarRigHolder.getOrCreate(application)
+    private val guitarPlaybackPort = PlayerControllerGuitarPlaybackPort(playerController)
 
     // Library & Settings Flows from Core
     val safRoots: StateFlow<List<SafRoot>> = core.library.safRoots
@@ -260,6 +269,9 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
     private val _cacheSizeBytes = MutableStateFlow(0L)
     val cacheSizeBytes: StateFlow<Long> = _cacheSizeBytes.asStateFlow()
 
+    private val _toneCacheSizeBytes = MutableStateFlow(0L)
+    val toneCacheSizeBytes: StateFlow<Long> = _toneCacheSizeBytes.asStateFlow()
+
     private val _updateState = MutableStateFlow<UiUpdateState>(UiUpdateState.Idle)
     val updateState: StateFlow<UiUpdateState> = _updateState.asStateFlow()
 
@@ -277,6 +289,30 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
     init {
         // Count-in click sound is always enabled by default
         playerController.loopEngine.setClickSoundEnabled(true)
+        // Bind process-scoped GuitarRigController to this PlayerController (Amendment A4)
+        GuitarRigHolder.bindPlayback(guitarPlaybackPort)
+        // Translate typed ToneNotice domain events into localized snackbars
+        viewModelScope.launch {
+            guitarRigController.notices.collect { notice ->
+                val s = AppStrings.current()
+                val text = when (notice) {
+                    ToneNotice.MicPermissionDenied -> s.toneNoticeMicPermissionDenied
+                    ToneNotice.MicFgsStartBlocked -> s.toneNoticeMicFgsBlocked
+                    ToneNotice.FileTooLarge -> s.toneNoticeFileTooLarge
+                    ToneNotice.UnsupportedToneFile -> s.toneNoticeUnsupportedFile
+                    ToneNotice.UnsupportedSchema -> s.toneNoticeUnsupportedSchema
+                    is ToneNotice.PresetSaved -> s.fmt(s.tonePresetSavedBannerTpl, notice.name)
+                    is ToneNotice.PresetReverted -> s.fmt(s.tonePresetRevertedBannerTpl, notice.name)
+                    is ToneNotice.PresetsImported -> s.fmt(s.toneNoticePresetsImportedTpl, notice.count)
+                    is ToneNotice.ArrangementsImported -> s.fmt(s.toneNoticeArrangementsImportedTpl, notice.count)
+                    is ToneNotice.PackLoaded -> s.fmt(s.tone3000PackLoadedBannerTpl, notice.title, notice.count)
+                    is ToneNotice.RawError -> notice.message
+                }
+                if (text.isNotBlank()) {
+                    emitMessage(text)
+                }
+            }
+        }
         // Keep queue metadata fresh when overrides or scans update MediaItems
         viewModelScope.launch {
             allMediaItems.collect { items ->
@@ -380,6 +416,36 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
 
     fun setLanStudioVisible(visible: Boolean) {
         _showLanStudio.value = visible
+    }
+
+    fun openAmpStudioFromPractice() {
+        _showNowPlaying.value = false
+        _selectedTab.value = MainTab.TONE
+    }
+
+    fun importToneInterchangeUri(
+        uri: Uri,
+        forceCurrentTrack: Boolean = false,
+        switchToToneTabIfPresets: Boolean = false,
+    ) {
+        viewModelScope.launch {
+            val targetId = if (forceCurrentTrack) {
+                playbackSnapshot.value.currentItem?.itemId?.toString()
+            } else {
+                null
+            }
+            val importedPresets = guitarRigController.importInterchangeUri(
+                uri = uri,
+                tracks = allMediaItems.value,
+                targetTrackId = targetId,
+                forceTargetTrack = forceCurrentTrack && targetId != null,
+            )
+            if (importedPresets && switchToToneTabIfPresets) {
+                _showNowPlaying.value = false
+                _showSettings.value = false
+                _selectedTab.value = MainTab.TONE
+            }
+        }
     }
 
     // --- SAF Folder Management & Drill-Down ---
@@ -985,6 +1051,7 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
             val feedbackBytes = File(app.cacheDir, "feedback").walkTopDown().filter { it.isFile }.sumOf { it.length() }
             val coversBytes = File(app.filesDir, "covers").walkTopDown().filter { it.isFile }.sumOf { it.length() }
             _cacheSizeBytes.value = waveformsBytes + stemsBytes + thumbsBytes + feedbackBytes + coversBytes
+            _toneCacheSizeBytes.value = guitarRigController.cacheSizeBytes()
         }
     }
 
@@ -1064,9 +1131,10 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
             if (practiceActive) {
                 add(
                     "practice speed=${ps.practiceSpeed} pitch=${ps.pitchSemitones}st/${ps.pitchCents}c " +
-                        "loop=${ps.loopEnabled} a=${ps.activeAMs} b=${ps.activeBMs}",
+                        "loop=${ps.loopEnabled} mode=${ps.practiceLoopMode.name} a=${ps.activeAMs} b=${ps.activeBMs}",
                 )
             }
+            addAll(guitarRigController.diagnosticsLines())
         }
         val modelDesc = listOfNotNull(
             Build.MANUFACTURER?.trim()?.takeIf { it.isNotEmpty() },
@@ -1260,6 +1328,7 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     override fun onCleared() {
+        GuitarRigHolder.unbindPlayback(guitarPlaybackPort)
         playerController.releaseUiResources()
         super.onCleared()
     }

@@ -6,6 +6,7 @@ import com.miniplayer.app.core.model.BeatGridSource
 import com.miniplayer.app.core.model.CountInMode
 import com.miniplayer.app.core.model.LibraryView
 import com.miniplayer.app.core.model.PlaylistFilter
+import com.miniplayer.app.core.model.PracticeLoopMode
 import com.miniplayer.app.core.model.StemType
 
 /**
@@ -18,6 +19,7 @@ interface AppStrings {
     val appName: String
     val tabLibrary: String
     val tabPlaylists: String
+    val tabTone: String
     val back: String
     val close: String
     val cancel: String
@@ -513,6 +515,195 @@ interface AppStrings {
     val lanStopServerBtn: String
     val lanStartServerBtnTpl: String
 
+    // Amp Studio, Tone Sheets, TONE3000, Practice Tone & 3-Way Loop
+    val toneHeaderTitle: String
+    val toneLiveOn: String
+    val toneLiveOff: String
+    val toneRouteWiredShort: String
+    val toneNoInterfaceShort: String
+    val toneFeedbackGuardTitle: String
+    val toneFeedbackGuardMessage: String
+    val toneTunerTitle: String
+    val toneTunerWaiting: String
+    val toneTunerInTune: String
+    val toneTunerMute: String
+    val tonePresetPickerTitle: String
+    val tonePresetTabBuiltIn: String
+    val tonePresetTabCustom: String
+    val tonePresetBuiltInBadge: String
+    val tonePresetCustomBadge: String
+    val tonePresetActiveBadge: String
+    val tonePresetPickerBuiltInNotice: String
+    val tonePresetSaveCurrentAsCustom: String
+    val tonePresetCustomEmptyTitle: String
+    val tonePresetCustomEmptyHint: String
+    val tonePresetUnsaved: String
+    val tonePresetSavedHint: String
+    val tonePresetBuiltInUnsaved: String
+    val tonePresetBuiltInReadOnlyHint: String
+    val tonePresetRevert: String
+    val tonePresetRevertShort: String
+    val tonePresetSaveAs: String
+    val tonePresetSaveAsShort: String
+    val tonePresetSaveAsPlaceholder: String
+    val tonePresetExportCurrent: String
+    val tonePresetExportAll: String
+    val tonePresetImportFile: String
+    val tonePresetDeleteConfirmTitleTpl: String
+    val tonePresetDeleteConfirmMsg: String
+    val tonePresetSavedBannerTpl: String
+    val tonePresetRevertedBannerTpl: String
+    val toneBlockGate: String
+    val toneBlockDrive: String
+    val toneBlockNam: String
+    val toneBlockCab: String
+    val toneBlockEq: String
+    val toneBlockSpace: String
+    val toneGateTitle: String
+    val toneGateThreshold: String
+    val toneGateRelease: String
+    val toneCalibrateLink: String
+    val toneDriveTitle: String
+    val toneDriveModeTS808: String
+    val toneDriveModeBD2: String
+    val toneDriveModeRAT: String
+    val toneDriveModeCleanBoost: String
+    val toneDriveModePedalNam: String
+    val toneDriveAmount: String
+    val toneDriveTone: String
+    val toneDriveLevel: String
+    val tonePedalNamInput: String
+    val tonePedalNamTone: String
+    val tonePedalNamMix: String
+    val toneNamTitle: String
+    val toneInputTrim: String
+    val toneOutputLevel: String
+    val toneSlimQuality: String
+    val toneCabTitle: String
+    val toneCabFullRigHint: String
+    val toneCabHpf: String
+    val toneCabLpf: String
+    val toneCabSteepLpf: String
+    val toneCabLevel: String
+    val toneEqTitle: String
+    val toneEqBass: String
+    val toneEqMid: String
+    val toneEqTreble: String
+    val toneEqPresence: String
+    val toneCompEnable: String
+    val toneCompThreshold: String
+    val toneCompRatio: String
+    val toneSpaceTitle: String
+    val toneDelayEnable: String
+    val toneDelayPingPong: String
+    val toneDelaySyncBpm: String
+    val toneDelayTime: String
+    val toneDelayFeedback: String
+    val toneDelayTone: String
+    val toneDelayMix: String
+    val toneReverbEnable: String
+    val toneReverbDecay: String
+    val toneReverbDamping: String
+    val toneReverbMix: String
+    val toneGearStagesHeader: String
+    val tonePickBuiltInAmp: String
+    val tonePickBuiltInPedal: String
+    val tonePickBuiltInIr: String
+    val toneOpenTone3000: String
+    val toneImportLocalFile: String
+    val toneAuditionTitle: String
+    val toneAuditionSubtitle: String
+    val toneAuditionStop: String
+    val toneAuditionJRock: String
+    val toneAuditionLead: String
+    val toneAuditionBlues: String
+    val toneAuditionClean: String
+    val toneAuditionRecord: String
+    val toneAuditionStopRec: String
+    val toneAuditionPlayRec: String
+    val toneIoSheetTitle: String
+    val toneIoRouteHeader: String
+    val toneIoOtgHintTitle: String
+    val toneIoOtgHintBody: String
+    val toneIoInterfacePresets: String
+    val toneIoChannelHeader: String
+    val toneIoBufferHeader: String
+    val toneIoDbuHeader: String
+    val toneIoCalibrateNamToggle: String
+    val toneIoSpeakerOverride: String
+    val toneIoPerfHeader: String
+    val toneIoPerfSummaryTpl: String
+    val toneAssetPickerAmpTitle: String
+    val toneAssetPickerPedalTitle: String
+    val toneAssetPickerIrTitle: String
+    val toneAssetSectionCustom: String
+    val toneAssetSectionBuiltIn: String
+    val toneFamilyStageCountTpl: String
+    val tone3000Title: String
+    val tone3000SetupTitle: String
+    val tone3000SetupSubtitle: String
+    val tone3000CopyRedirect: String
+    val tone3000KeyPlaceholder: String
+    val tone3000Connected: String
+    val tone3000SignIn: String
+    val tone3000SignOut: String
+    val tone3000WebPicker: String
+    val tone3000SearchPlaceholder: String
+    val tone3000FeedTrending: String
+    val tone3000FeedLatest: String
+    val tone3000FeedFavorites: String
+    val tone3000FeedDownloaded: String
+    val toneFilterAll: String
+    val toneFilterAmp: String
+    val toneFilterFullRig: String
+    val toneFilterPedal: String
+    val toneFilterIR: String
+    val tone3000QuickSearchHeader: String
+    val tone3000LoadingVariants: String
+    val tone3000DownloadPackTpl: String
+    val tone3000DownloadingPackProgressTpl: String
+    val tone3000LoadVariant: String
+    val tone3000Downloading: String
+    val tone3000PackLoadedBannerTpl: String
+    val tonePracticeGuitarOn: String
+    val tonePracticeGuitarOff: String
+    val tonePracticeOpenStudio: String
+    val tonePracticeGuitarLevel: String
+    val tonePracticeBackingLevel: String
+    val tonePracticeBindTrack: String
+    val tonePracticeBoundBannerTpl: String
+    val tonePracticeUnboundBanner: String
+    val toneArrangementTitle: String
+    val toneArrangementAutoSwitch: String
+    val toneArrangementEmptyHint: String
+    val toneArrangementImport: String
+    val toneArrangementExport: String
+    val practiceLoopModeOffShort: String
+    val practiceLoopModeTrackShort: String
+    val practiceLoopModeSectionShort: String
+    val practiceLoopModeOffFull: String
+    val practiceLoopModeTrackFull: String
+    val practiceLoopModeSectionFull: String
+    val practiceSplitSectionShort: String
+    val practiceSplitSectionHere: String
+    val practiceSplitDisabledHint: String
+    val practiceSplitAddedBannerTpl: String
+    val practiceSectionPickToneAction: String
+    val practiceSectionRenameAction: String
+    val practiceSectionRenamePlaceholder: String
+    val practiceSectionMergeDeleteAction: String
+    val toneNoticeMicPermissionDenied: String
+    val toneNoticeMicFgsBlocked: String
+    val toneNoticeFileTooLarge: String
+    val toneNoticeUnsupportedFile: String
+    val toneNoticeUnsupportedSchema: String
+    val toneNoticePresetsImportedTpl: String
+    val toneNoticeArrangementsImportedTpl: String
+    val settingsToneCacheTitle: String
+    val settingsToneCacheSubtitleTpl: String
+    val toneCopied: String
+    val toneDone: String
+
     val presetSectionLabels: List<String>
         get() = listOf(
             presetSectionIntro,
@@ -556,6 +747,18 @@ interface AppStrings {
     fun countInShortLabel(mode: CountInMode): String = when (mode) {
         CountInMode.OFF -> countInOffShort
         else -> countInBadge4
+    }
+
+    fun practiceLoopModeShortLabel(mode: PracticeLoopMode): String = when (mode) {
+        PracticeLoopMode.OFF -> practiceLoopModeOffShort
+        PracticeLoopMode.TRACK -> practiceLoopModeTrackShort
+        PracticeLoopMode.SECTION -> practiceLoopModeSectionShort
+    }
+
+    fun practiceLoopModeFullLabel(mode: PracticeLoopMode): String = when (mode) {
+        PracticeLoopMode.OFF -> practiceLoopModeOffFull
+        PracticeLoopMode.TRACK -> practiceLoopModeTrackFull
+        PracticeLoopMode.SECTION -> practiceLoopModeSectionFull
     }
 
     fun beatGridSourceSuffix(source: BeatGridSource): String = when (source) {
@@ -611,6 +814,7 @@ interface AppStrings {
             override val appName = "Play"
             override val tabLibrary = "媒体库"
             override val tabPlaylists = "播放列表"
+            override val tabTone = "音色"
             override val back = "返回"
             override val close = "关闭"
             override val cancel = "取消"
@@ -1096,12 +1300,201 @@ interface AppStrings {
             override val lanPinToggleSubtitle = "防火墙默认仅允许局域网私有 IP 访问，绝不暴露公网"
             override val lanStopServerBtn = "停止服务"
             override val lanStartServerBtnTpl = "启动服务 (端口 {0})"
+
+            override val toneHeaderTitle = "音色室"
+            override val toneLiveOn = "监听中"
+            override val toneLiveOff = "监听"
+            override val toneRouteWiredShort = "耳机"
+            override val toneNoInterfaceShort = "未接声卡"
+            override val toneFeedbackGuardTitle = "防啸叫安全保护已启用"
+            override val toneFeedbackGuardMessage = "检测到正在使用手机扬声器或蓝牙输出，为防止剧烈啸叫已拦截实时监听。请接入 USB 声卡或有线耳机，或在 I/O 设置中手动允许外放。"
+            override val toneTunerTitle = "十二平均律调音器"
+            override val toneTunerWaiting = "请拨动吉他琴弦…"
+            override val toneTunerInTune = "音准完美"
+            override val toneTunerMute = "静音"
+            override val tonePresetPickerTitle = "选择音色预设"
+            override val tonePresetTabBuiltIn = "预置"
+            override val tonePresetTabCustom = "自定义"
+            override val tonePresetBuiltInBadge = "预置"
+            override val tonePresetCustomBadge = "自定义"
+            override val tonePresetActiveBadge = "当前"
+            override val tonePresetPickerBuiltInNotice = "内置音色预置为只读保护，可自由微调参数并点击「另存为」生成自定义预设。"
+            override val tonePresetSaveCurrentAsCustom = "当前另存为自定义"
+            override val tonePresetCustomEmptyTitle = "暂无自定义音色预设"
+            override val tonePresetCustomEmptyHint = "调节任意预置后点击「另存为」，或导入 .playtone 文件即可保存到这里。"
+            override val tonePresetUnsaved = "参数已修改（未保存）"
+            override val tonePresetSavedHint = "自定义预设已保存"
+            override val tonePresetBuiltInUnsaved = "内置预置已微调 · 仅支持另存为"
+            override val tonePresetBuiltInReadOnlyHint = "内置预置只读 · 点按另存为自定义"
+            override val tonePresetRevert = "撤销未保存的修改"
+            override val tonePresetRevertShort = "还原"
+            override val tonePresetSaveAs = "另存为新预设"
+            override val tonePresetSaveAsShort = "另存为"
+            override val tonePresetSaveAsPlaceholder = "输入预设名称…"
+            override val tonePresetExportCurrent = "导出当前预设 (.playtone)"
+            override val tonePresetExportAll = "导出全部预设 (.playtone)"
+            override val tonePresetImportFile = "导入 .playtone / .playarr 文件"
+            override val tonePresetDeleteConfirmTitleTpl = "删除自定义预设「{0}」？"
+            override val tonePresetDeleteConfirmMsg = "删除后无法恢复，但不会影响已缓存的 NAM / IR 模型文件。"
+            override val tonePresetSavedBannerTpl = "已保存音色预设「{0}」"
+            override val tonePresetRevertedBannerTpl = "已还原「{0}」的参数"
+            override val toneBlockGate = "降噪门"
+            override val toneBlockDrive = "过载"
+            override val toneBlockNam = "箱头"
+            override val toneBlockCab = "箱体IR"
+            override val toneBlockEq = "均衡"
+            override val toneBlockSpace = "空间"
+            override val toneGateTitle = "输入降噪门 (Noise Gate)"
+            override val toneGateThreshold = "阈值"
+            override val toneGateRelease = "释放时间"
+            override val toneCalibrateLink = "USB 声卡 I/O 与电平标定"
+            override val toneDriveTitle = "前级激励 / 单块 (Drive)"
+            override val toneDriveModeTS808 = "TS808"
+            override val toneDriveModeBD2 = "BD-2"
+            override val toneDriveModeRAT = "RAT 2"
+            override val toneDriveModeCleanBoost = "Boost"
+            override val toneDriveModePedalNam = "单块NAM"
+            override val toneDriveAmount = "增益量"
+            override val toneDriveTone = "音色明暗"
+            override val toneDriveLevel = "输出电平"
+            override val tonePedalNamInput = "单块输入推力"
+            override val tonePedalNamTone = "单块音色"
+            override val tonePedalNamMix = "干湿混合比"
+            override val toneNamTitle = "NAM 神经网络箱头"
+            override val toneInputTrim = "输入增益微调"
+            override val toneOutputLevel = "输出电平"
+            override val toneSlimQuality = "NAM A2 算力缩放"
+            override val toneCabTitle = "箱体脉冲响应 (Cab IR)"
+            override val toneCabFullRigHint = "当前箱头为 Full Rig 完整采样（已含箱体与话筒），已自动旁路外部 IR。"
+            override val toneCabHpf = "低切高通 (HPF)"
+            override val toneCabLpf = "高切低通 (LPF)"
+            override val toneCabSteepLpf = "48 dB/oct 陡峭高切"
+            override val toneCabLevel = "箱体电平"
+            override val toneEqTitle = "4 段后级均衡与压缩"
+            override val toneEqBass = "低频 Bass"
+            override val toneEqMid = "中频 Mid"
+            override val toneEqTreble = "高频 Treble"
+            override val toneEqPresence = "临场感 Presence"
+            override val toneCompEnable = "后级压缩器 (Post-Comp)"
+            override val toneCompThreshold = "压缩阈值"
+            override val toneCompRatio = "压缩比"
+            override val toneSpaceTitle = "空间效果 (Delay + Reverb)"
+            override val toneDelayEnable = "立体声延迟 (Delay)"
+            override val toneDelayPingPong = "乒乓声像"
+            override val toneDelaySyncBpm = "同步曲目 BPM"
+            override val toneDelayTime = "延迟时间"
+            override val toneDelayFeedback = "反馈次数"
+            override val toneDelayTone = "回声高频滤波"
+            override val toneDelayMix = "延迟干湿比"
+            override val toneReverbEnable = "板式混响 (Plate Reverb)"
+            override val toneReverbDecay = "混响衰减"
+            override val toneReverbDamping = "高频阻尼"
+            override val toneReverbMix = "混响干湿比"
+            override val toneGearStagesHeader = "档位 / 通道切换"
+            override val tonePickBuiltInAmp = "内置箱头库"
+            override val tonePickBuiltInPedal = "内置单块库"
+            override val tonePickBuiltInIr = "内置箱体 IR"
+            override val toneOpenTone3000 = "浏览 TONE3000"
+            override val toneImportLocalFile = "本地导入"
+            override val toneAuditionTitle = "免接吉他干声试听与录制"
+            override val toneAuditionSubtitle = "内置工作室 DI 乐句循环或录制 15 秒个人干声，随时对比音色"
+            override val toneAuditionStop = "停止试听"
+            override val toneAuditionJRock = "日摇节奏"
+            override val toneAuditionLead = "主音独奏"
+            override val toneAuditionBlues = "布鲁斯"
+            override val toneAuditionClean = "清音分解"
+            override val toneAuditionRecord = "录制干声"
+            override val toneAuditionStopRec = "停止录制"
+            override val toneAuditionPlayRec = "回放干声"
+            override val toneIoSheetTitle = "音频 I/O 与声卡标定"
+            override val toneIoRouteHeader = "当前音频路由"
+            override val toneIoOtgHintTitle = "未检测到 USB 声卡？"
+            override val toneIoOtgHintBody = "一加 / ColorOS 手机请先在「系统设置 → 其他设置 → OTG 连接」中开启 OTG 供电，再接入 USB-C 声卡。"
+            override val toneIoInterfacePresets = "声卡电平快速标定"
+            override val toneIoChannelHeader = "乐器输入通道"
+            override val toneIoBufferHeader = "音频缓冲大小 (延迟 / 稳定性)"
+            override val toneIoDbuHeader = "声卡满幅标定 (0 dBFS)"
+            override val toneIoCalibrateNamToggle = "按模型 input_level_dbu 自动标定"
+            override val toneIoSpeakerOverride = "允许扬声器外放监听（谨慎开启）"
+            override val toneIoPerfHeader = "实时 AAudio 引擎状态"
+            override val toneIoPerfSummaryTpl = "模式 {0} · 共享 {1} · 突发 {2}f · 欠载 {3}"
+            override val toneAssetPickerAmpTitle = "选择箱头模型 (NAM)"
+            override val toneAssetPickerPedalTitle = "选择单块模型 (NAM)"
+            override val toneAssetPickerIrTitle = "选择箱体 IR (.wav)"
+            override val toneAssetSectionCustom = "已下载 / 本地导入"
+            override val toneAssetSectionBuiltIn = "内置精选 TonePack (NAM A2)"
+            override val toneFamilyStageCountTpl = "{0} 档"
+            override val tone3000Title = "TONE3000 社区音色库"
+            override val tone3000SetupTitle = "配置 TONE3000 Publishable Key"
+            override val tone3000SetupSubtitle = "前往 tone3000.com 开发者页面创建应用并填入下方 Redirect URI，复制 t3k_pub_ 开头密钥即可登录。"
+            override val tone3000CopyRedirect = "复制回调地址"
+            override val tone3000KeyPlaceholder = "t3k_pub_..."
+            override val tone3000Connected = "已登录 TONE3000"
+            override val tone3000SignIn = "OAuth 登录 TONE3000"
+            override val tone3000SignOut = "退出登录"
+            override val tone3000WebPicker = "网页选音色"
+            override val tone3000SearchPlaceholder = "搜索箱头、单块、箱体或艺人…"
+            override val tone3000FeedTrending = "热门"
+            override val tone3000FeedLatest = "最新"
+            override val tone3000FeedFavorites = "收藏"
+            override val tone3000FeedDownloaded = "已下载"
+            override val toneFilterAll = "全部"
+            override val toneFilterAmp = "箱头"
+            override val toneFilterFullRig = "全套"
+            override val toneFilterPedal = "单块"
+            override val toneFilterIR = "箱体 IR"
+            override val tone3000QuickSearchHeader = "精选快捷搜索（孤独摇滚 / John Mayer）"
+            override val tone3000LoadingVariants = "正在加载音色变体…"
+            override val tone3000DownloadPackTpl = "整包下载 ({0} 档)"
+            override val tone3000DownloadingPackProgressTpl = "正在下载 {0}/{1}…"
+            override val tone3000LoadVariant = "下载并加载"
+            override val tone3000Downloading = "下载中…"
+            override val tone3000PackLoadedBannerTpl = "已下载「{0}」整包（{1} 档）"
+            override val tonePracticeGuitarOn = "吉他开"
+            override val tonePracticeGuitarOff = "吉他"
+            override val tonePracticeOpenStudio = "音色室"
+            override val tonePracticeGuitarLevel = "吉他音量"
+            override val tonePracticeBackingLevel = "伴奏音量"
+            override val tonePracticeBindTrack = "将当前音色固定到此曲目"
+            override val tonePracticeBoundBannerTpl = "已将音色「{0}」固定到当前曲目"
+            override val tonePracticeUnboundBanner = "已取消当前曲目的固定音色"
+            override val toneArrangementTitle = "曲目段落音色编排"
+            override val toneArrangementAutoSwitch = "自动切音色"
+            override val toneArrangementEmptyHint = "在波形任意播放位置点击「切分段落」，即可按段落自动切换不同音色或单段循环。"
+            override val toneArrangementImport = "导入编排"
+            override val toneArrangementExport = "导出编排"
+            override val practiceLoopModeOffShort = "顺序"
+            override val practiceLoopModeTrackShort = "整曲"
+            override val practiceLoopModeSectionShort = "单段"
+            override val practiceLoopModeOffFull = "顺序播放"
+            override val practiceLoopModeTrackFull = "整曲循环"
+            override val practiceLoopModeSectionFull = "当前段落循环"
+            override val practiceSplitSectionShort = "切分"
+            override val practiceSplitSectionHere = "在当前位置切分段落"
+            override val practiceSplitDisabledHint = "请先将播放头移动到距离起止或已有分隔线至少 0.5 秒的位置"
+            override val practiceSplitAddedBannerTpl = "已在 {0} 切分出段落「{1}」"
+            override val practiceSectionPickToneAction = "为该段落指定音色"
+            override val practiceSectionRenameAction = "重命名段落"
+            override val practiceSectionRenamePlaceholder = "如：前奏、主歌、副歌、Solo…"
+            override val practiceSectionMergeDeleteAction = "合并并删除此段落"
+            override val toneNoticeMicPermissionDenied = "未授予麦克风权限，实时吉他监听与调音器不可用（内置 DI 试听仍可正常使用）"
+            override val toneNoticeMicFgsBlocked = "系统阻止启动后台音频监听服务，请回到前台后重新开启监听"
+            override val toneNoticeFileTooLarge = "文件为空或超过 64 MB 大小上限"
+            override val toneNoticeUnsupportedFile = "不支持的音色文件格式，请选择 .nam 或 .wav 文件"
+            override val toneNoticeUnsupportedSchema = "无法识别的音色分享文件格式（需 .playtone 或 .playarr）"
+            override val toneNoticePresetsImportedTpl = "已导入 {0} 个音色预设"
+            override val toneNoticeArrangementsImportedTpl = "已导入 {0} 份曲目段落编排"
+            override val settingsToneCacheTitle = "音色模型缓存 (NAM / IR)"
+            override val settingsToneCacheSubtitleTpl = "已缓存下载与导入的音色资产：{0}（管理请前往音色室）"
+            override val toneCopied = "已复制"
+            override val toneDone = "完成"
         }
 
         val EN: AppStrings = object : AppStrings {
             override val appName = "Play"
             override val tabLibrary = "Library"
             override val tabPlaylists = "Playlists"
+            override val tabTone = "Amp"
             override val back = "Back"
             override val close = "Close"
             override val cancel = "Cancel"
@@ -1587,12 +1980,201 @@ interface AppStrings {
             override val lanPinToggleSubtitle = "Firewall allows private LAN IPs only — never exposed publicly"
             override val lanStopServerBtn = "Stop Server"
             override val lanStartServerBtnTpl = "Start Server (Port {0})"
+
+            override val toneHeaderTitle = "Amp Studio"
+            override val toneLiveOn = "Live On"
+            override val toneLiveOff = "Monitor"
+            override val toneRouteWiredShort = "Wired"
+            override val toneNoInterfaceShort = "No USB"
+            override val toneFeedbackGuardTitle = "Feedback Safety Guard Active"
+            override val toneFeedbackGuardMessage = "Phone speaker or Bluetooth output detected. Live monitoring is blocked to prevent loud acoustic feedback. Connect a USB audio interface or wired headphones, or override in I/O settings."
+            override val toneTunerTitle = "Chromatic Tuner"
+            override val toneTunerWaiting = "Pluck a string..."
+            override val toneTunerInTune = "In Tune"
+            override val toneTunerMute = "Mute"
+            override val tonePresetPickerTitle = "Select Tone Preset"
+            override val tonePresetTabBuiltIn = "Built-in"
+            override val tonePresetTabCustom = "Custom"
+            override val tonePresetBuiltInBadge = "Built-in"
+            override val tonePresetCustomBadge = "Custom"
+            override val tonePresetActiveBadge = "Active"
+            override val tonePresetPickerBuiltInNotice = "Built-in factory presets are read-only. Tweak any parameter freely and tap Save As to create a custom preset."
+            override val tonePresetSaveCurrentAsCustom = "Save Current as Custom"
+            override val tonePresetCustomEmptyTitle = "No Custom Presets Yet"
+            override val tonePresetCustomEmptyHint = "Adjust any rig and tap Save As, or import a .playtone file to store custom presets here."
+            override val tonePresetUnsaved = "Unsaved edits"
+            override val tonePresetSavedHint = "Custom preset saved"
+            override val tonePresetBuiltInUnsaved = "Built-in tweaked · Save As only"
+            override val tonePresetBuiltInReadOnlyHint = "Read-only built-in · Tap Save As"
+            override val tonePresetRevert = "Revert unsaved changes"
+            override val tonePresetRevertShort = "Revert"
+            override val tonePresetSaveAs = "Save As New Preset"
+            override val tonePresetSaveAsShort = "Save As"
+            override val tonePresetSaveAsPlaceholder = "Preset name..."
+            override val tonePresetExportCurrent = "Export Current Preset (.playtone)"
+            override val tonePresetExportAll = "Export All Presets (.playtone)"
+            override val tonePresetImportFile = "Import .playtone / .playarr File"
+            override val tonePresetDeleteConfirmTitleTpl = "Delete custom preset \"{0}\"?"
+            override val tonePresetDeleteConfirmMsg = "This removes the preset permanently without deleting cached NAM or IR files."
+            override val tonePresetSavedBannerTpl = "Saved tone preset \"{0}\""
+            override val tonePresetRevertedBannerTpl = "Reverted \"{0}\""
+            override val toneBlockGate = "Gate"
+            override val toneBlockDrive = "Drive"
+            override val toneBlockNam = "Amp"
+            override val toneBlockCab = "Cab IR"
+            override val toneBlockEq = "EQ"
+            override val toneBlockSpace = "Space"
+            override val toneGateTitle = "Noise Gate"
+            override val toneGateThreshold = "Threshold"
+            override val toneGateRelease = "Release"
+            override val toneCalibrateLink = "USB Audio I/O & Calibration"
+            override val toneDriveTitle = "Overdrive / Pedal"
+            override val toneDriveModeTS808 = "TS808"
+            override val toneDriveModeBD2 = "BD-2"
+            override val toneDriveModeRAT = "RAT 2"
+            override val toneDriveModeCleanBoost = "Boost"
+            override val toneDriveModePedalNam = "Pedal NAM"
+            override val toneDriveAmount = "Drive"
+            override val toneDriveTone = "Tone"
+            override val toneDriveLevel = "Level"
+            override val tonePedalNamInput = "Pedal Input"
+            override val tonePedalNamTone = "Pedal Tone"
+            override val tonePedalNamMix = "Wet / Dry Mix"
+            override val toneNamTitle = "NAM Neural Amp"
+            override val toneInputTrim = "Input Trim"
+            override val toneOutputLevel = "Output Level"
+            override val toneSlimQuality = "NAM A2 Slim Ratio"
+            override val toneCabTitle = "Cabinet IR Convolver"
+            override val toneCabFullRigHint = "The active amp is a Full Rig capture (cab + mic baked in). External Cab IR is auto-bypassed."
+            override val toneCabHpf = "High-Pass (HPF)"
+            override val toneCabLpf = "Low-Pass (LPF)"
+            override val toneCabSteepLpf = "48 dB/oct Steep LPF"
+            override val toneCabLevel = "Cabinet Level"
+            override val toneEqTitle = "4-Band Post EQ & Comp"
+            override val toneEqBass = "Bass"
+            override val toneEqMid = "Mid"
+            override val toneEqTreble = "Treble"
+            override val toneEqPresence = "Presence"
+            override val toneCompEnable = "Post Compressor"
+            override val toneCompThreshold = "Threshold"
+            override val toneCompRatio = "Ratio"
+            override val toneSpaceTitle = "Space (Delay + Reverb)"
+            override val toneDelayEnable = "Stereo Delay"
+            override val toneDelayPingPong = "Ping-Pong"
+            override val toneDelaySyncBpm = "Sync Track BPM"
+            override val toneDelayTime = "Delay Time"
+            override val toneDelayFeedback = "Feedback"
+            override val toneDelayTone = "Echo Tone"
+            override val toneDelayMix = "Delay Mix"
+            override val toneReverbEnable = "Plate Reverb"
+            override val toneReverbDecay = "Decay"
+            override val toneReverbDamping = "Damping"
+            override val toneReverbMix = "Reverb Mix"
+            override val toneGearStagesHeader = "Channel / Gain Stage"
+            override val tonePickBuiltInAmp = "Amp Library"
+            override val tonePickBuiltInPedal = "Pedal Library"
+            override val tonePickBuiltInIr = "Cab IR Library"
+            override val toneOpenTone3000 = "Browse TONE3000"
+            override val toneImportLocalFile = "Import File"
+            override val toneAuditionTitle = "Hands-Free DI Audition & Recorder"
+            override val toneAuditionSubtitle = "Loop studio DI riffs or record 15s of your dry guitar to audition tones"
+            override val toneAuditionStop = "Stop"
+            override val toneAuditionJRock = "J-Rock"
+            override val toneAuditionLead = "Lead"
+            override val toneAuditionBlues = "Blues"
+            override val toneAuditionClean = "Clean"
+            override val toneAuditionRecord = "Record DI"
+            override val toneAuditionStopRec = "Stop Rec"
+            override val toneAuditionPlayRec = "Play DI"
+            override val toneIoSheetTitle = "Audio I/O & Calibration"
+            override val toneIoRouteHeader = "Active Audio Route"
+            override val toneIoOtgHintTitle = "USB Audio Interface Not Detected?"
+            override val toneIoOtgHintBody = "On OnePlus / ColorOS devices, enable Settings -> Additional Settings -> OTG Connection before plugging in your USB-C audio interface."
+            override val toneIoInterfacePresets = "Interface Calibration Presets"
+            override val toneIoChannelHeader = "Instrument Input Channel"
+            override val toneIoBufferHeader = "Audio Buffer Size (Latency vs Stability)"
+            override val toneIoDbuHeader = "Interface Max Input (0 dBFS)"
+            override val toneIoCalibrateNamToggle = "Auto-calibrate to NAM input_level_dbu"
+            override val toneIoSpeakerOverride = "Allow Speaker Live Monitoring (Use Caution)"
+            override val toneIoPerfHeader = "Real-Time AAudio Engine"
+            override val toneIoPerfSummaryTpl = "Mode {0} · Sharing {1} · Burst {2}f · Underruns {3}"
+            override val toneAssetPickerAmpTitle = "Select Amp Model (NAM)"
+            override val toneAssetPickerPedalTitle = "Select Pedal Model (NAM)"
+            override val toneAssetPickerIrTitle = "Select Cabinet IR (.wav)"
+            override val toneAssetSectionCustom = "Downloaded & Local Files"
+            override val toneAssetSectionBuiltIn = "Built-in TonePack (NAM A2)"
+            override val toneFamilyStageCountTpl = "{0} stages"
+            override val tone3000Title = "TONE3000 Community"
+            override val tone3000SetupTitle = "Configure TONE3000 Publishable Key"
+            override val tone3000SetupSubtitle = "Create an app on tone3000.com with the Redirect URI below, then paste your t3k_pub_ publishable key to sign in."
+            override val tone3000CopyRedirect = "Copy Redirect URI"
+            override val tone3000KeyPlaceholder = "t3k_pub_..."
+            override val tone3000Connected = "Signed in to TONE3000"
+            override val tone3000SignIn = "Sign In with OAuth"
+            override val tone3000SignOut = "Sign Out"
+            override val tone3000WebPicker = "Web Tone Picker"
+            override val tone3000SearchPlaceholder = "Search amps, pedals, cabs, or artists..."
+            override val tone3000FeedTrending = "Trending"
+            override val tone3000FeedLatest = "Latest"
+            override val tone3000FeedFavorites = "Favorites"
+            override val tone3000FeedDownloaded = "Downloaded"
+            override val toneFilterAll = "All"
+            override val toneFilterAmp = "Amp"
+            override val toneFilterFullRig = "Full Rig"
+            override val toneFilterPedal = "Pedal"
+            override val toneFilterIR = "Cab IR"
+            override val tone3000QuickSearchHeader = "Curated Quick Searches (Bocchi / John Mayer)"
+            override val tone3000LoadingVariants = "Loading model variants..."
+            override val tone3000DownloadPackTpl = "Download Pack ({0})"
+            override val tone3000DownloadingPackProgressTpl = "Downloading {0}/{1}..."
+            override val tone3000LoadVariant = "Load"
+            override val tone3000Downloading = "Loading..."
+            override val tone3000PackLoadedBannerTpl = "Loaded \"{0}\" pack ({1} stages)"
+            override val tonePracticeGuitarOn = "Guitar On"
+            override val tonePracticeGuitarOff = "Guitar"
+            override val tonePracticeOpenStudio = "Amp Studio"
+            override val tonePracticeGuitarLevel = "Guitar"
+            override val tonePracticeBackingLevel = "Backing"
+            override val tonePracticeBindTrack = "Pin active tone preset to this track"
+            override val tonePracticeBoundBannerTpl = "Pinned \"{0}\" to current track"
+            override val tonePracticeUnboundBanner = "Unpinned tone preset from track"
+            override val toneArrangementTitle = "Song Tone Arrangement"
+            override val toneArrangementAutoSwitch = "Auto Switch"
+            override val toneArrangementEmptyHint = "Tap Split at the playhead to divide the track into timed sections for automatic tone switching or section looping."
+            override val toneArrangementImport = "Import"
+            override val toneArrangementExport = "Export"
+            override val practiceLoopModeOffShort = "Off"
+            override val practiceLoopModeTrackShort = "Track"
+            override val practiceLoopModeSectionShort = "Section"
+            override val practiceLoopModeOffFull = "Loop Off"
+            override val practiceLoopModeTrackFull = "Loop Track"
+            override val practiceLoopModeSectionFull = "Loop Section"
+            override val practiceSplitSectionShort = "Split"
+            override val practiceSplitSectionHere = "Split Section Here"
+            override val practiceSplitDisabledHint = "Move playhead at least 0.5s away from track edges and existing dividers"
+            override val practiceSplitAddedBannerTpl = "Split section \"{1}\" at {0}"
+            override val practiceSectionPickToneAction = "Assign Tone Preset"
+            override val practiceSectionRenameAction = "Rename Section"
+            override val practiceSectionRenamePlaceholder = "Intro, Verse, Chorus, Solo..."
+            override val practiceSectionMergeDeleteAction = "Merge & Remove Section"
+            override val toneNoticeMicPermissionDenied = "Microphone permission denied. Live monitor and tuner are unavailable (offline DI audition still works)."
+            override val toneNoticeMicFgsBlocked = "System blocked live audio foreground service. Return to the app and toggle Monitor again."
+            override val toneNoticeFileTooLarge = "File is empty or exceeds the 64 MB limit"
+            override val toneNoticeUnsupportedFile = "Unsupported tone file. Choose a .nam or .wav file."
+            override val toneNoticeUnsupportedSchema = "Unrecognized interchange file schema (expected .playtone or .playarr)."
+            override val toneNoticePresetsImportedTpl = "Imported {0} tone presets"
+            override val toneNoticeArrangementsImportedTpl = "Imported {0} song tone arrangements"
+            override val settingsToneCacheTitle = "Tone Model Cache (NAM / IR)"
+            override val settingsToneCacheSubtitleTpl = "Downloaded & imported tone assets: {0} (manage inside Amp Studio)"
+            override val toneCopied = "Copied"
+            override val toneDone = "Done"
         }
 
         val JA: AppStrings = object : AppStrings {
             override val appName = "Play"
             override val tabLibrary = "ライブラリ"
             override val tabPlaylists = "プレイリスト"
+            override val tabTone = "アンプ"
             override val back = "戻る"
             override val close = "閉じる"
             override val cancel = "キャンセル"
@@ -2078,6 +2660,194 @@ interface AppStrings {
             override val lanPinToggleSubtitle = "ローカル LAN のプライベート IP のみ許可され、外部公開されません"
             override val lanStopServerBtn = "サーバーを停止"
             override val lanStartServerBtnTpl = "サーバーを起動 (ポート {0})"
+
+            override val toneHeaderTitle = "アンプスタジオ"
+            override val toneLiveOn = "モニター中"
+            override val toneLiveOff = "モニター"
+            override val toneRouteWiredShort = "有線"
+            override val toneNoInterfaceShort = "USB未接続"
+            override val toneFeedbackGuardTitle = "ハウリング防止ガード作動中"
+            override val toneFeedbackGuardMessage = "本体スピーカーまたは Bluetooth 出力を検出したためライブモニターを停止しました。USB オーディオインターフェースまたは有線イヤホンを接続するか、I/O 設定で許可してください。"
+            override val toneTunerTitle = "クロマチックチューナー"
+            override val toneTunerWaiting = "弦を弾いてください…"
+            override val toneTunerInTune = "チューニング完了"
+            override val toneTunerMute = "ミュート"
+            override val tonePresetPickerTitle = "音色プリセットを選択"
+            override val tonePresetTabBuiltIn = "プリセット"
+            override val tonePresetTabCustom = "カスタム"
+            override val tonePresetBuiltInBadge = "プリセット"
+            override val tonePresetCustomBadge = "カスタム"
+            override val tonePresetActiveBadge = "使用中"
+            override val tonePresetPickerBuiltInNotice = "内蔵プリセットは読み取り専用です。パラメータを調整し「別名保存」でカスタムプリセットを作成できます。"
+            override val tonePresetSaveCurrentAsCustom = "現在をカスタム保存"
+            override val tonePresetCustomEmptyTitle = "カスタムプリセットはまだありません"
+            override val tonePresetCustomEmptyHint = "好みの設定を「別名保存」するか、.playtone ファイルをインポートするとここに保存されます。"
+            override val tonePresetUnsaved = "未保存の変更あり"
+            override val tonePresetSavedHint = "カスタムプリセット保存済み"
+            override val tonePresetBuiltInUnsaved = "内蔵プリセット調整中 · 別名保存のみ"
+            override val tonePresetBuiltInReadOnlyHint = "内蔵プリセット（読取専用）· 別名保存可"
+            override val tonePresetRevert = "未保存の変更を元に戻す"
+            override val tonePresetRevertShort = "元に戻す"
+            override val tonePresetSaveAs = "別名で保存"
+            override val tonePresetSaveAsShort = "別名保存"
+            override val tonePresetSaveAsPlaceholder = "プリセット名を入力…"
+            override val tonePresetExportCurrent = "現在のプリセットを書き出し (.playtone)"
+            override val tonePresetExportAll = "全プリセットを書き出し (.playtone)"
+            override val tonePresetImportFile = ".playtone / .playarr を読み込み"
+            override val tonePresetDeleteConfirmTitleTpl = "カスタムプリセット「{0}」を削除しますか？"
+            override val tonePresetDeleteConfirmMsg = "プリセットのみ削除され、キャッシュ済みの NAM / IR ファイルは保持されます。"
+            override val tonePresetSavedBannerTpl = "プリセット「{0}」を保存しました"
+            override val tonePresetRevertedBannerTpl = "「{0}」の設定を元に戻しました"
+            override val toneBlockGate = "ゲート"
+            override val toneBlockDrive = "歪み"
+            override val toneBlockNam = "アンプ"
+            override val toneBlockCab = "キャビIR"
+            override val toneBlockEq = "EQ"
+            override val toneBlockSpace = "空間系"
+            override val toneGateTitle = "ノイズゲート (Noise Gate)"
+            override val toneGateThreshold = "スレッショルド"
+            override val toneGateRelease = "リリース"
+            override val toneCalibrateLink = "USB I/O とレベル校正"
+            override val toneDriveTitle = "オーバードライブ / ペダル"
+            override val toneDriveModeTS808 = "TS808"
+            override val toneDriveModeBD2 = "BD-2"
+            override val toneDriveModeRAT = "RAT 2"
+            override val toneDriveModeCleanBoost = "Boost"
+            override val toneDriveModePedalNam = "ペダルNAM"
+            override val toneDriveAmount = "ドライブ"
+            override val toneDriveTone = "トーン"
+            override val toneDriveLevel = "レベル"
+            override val tonePedalNamInput = "ペダル入力"
+            override val tonePedalNamTone = "ペダルトーン"
+            override val tonePedalNamMix = "ドライ/ウェット比"
+            override val toneNamTitle = "NAM ニューラルアンプ"
+            override val toneInputTrim = "入力トリム"
+            override val toneOutputLevel = "出力レベル"
+            override val toneSlimQuality = "NAM A2 品質スケール"
+            override val toneCabTitle = "キャビネット IR (Cab IR)"
+            override val toneCabFullRigHint = "現在のアンプは Full Rig（キャビ・マイク込み）のため、外部 IR は自動的にバイパスされます。"
+            override val toneCabHpf = "ハイパス (HPF)"
+            override val toneCabLpf = "ローパス (LPF)"
+            override val toneCabSteepLpf = "48 dB/oct 急峻 LPF"
+            override val toneCabLevel = "キャビレベル"
+            override val toneEqTitle = "4バンド EQ & コンプ"
+            override val toneEqBass = "低域 Bass"
+            override val toneEqMid = "中域 Mid"
+            override val toneEqTreble = "高域 Treble"
+            override val toneEqPresence = "プレゼンス Presence"
+            override val toneCompEnable = "ポストコンプレッサー"
+            override val toneCompThreshold = "スレッショルド"
+            override val toneCompRatio = "レシオ"
+            override val toneSpaceTitle = "空間エフェクト (Delay + Reverb)"
+            override val toneDelayEnable = "ステレオディレイ"
+            override val toneDelayPingPong = "ピンポン"
+            override val toneDelaySyncBpm = "曲の BPM に同期"
+            override val toneDelayTime = "ディレイタイム"
+            override val toneDelayFeedback = "フィードバック"
+            override val toneDelayTone = "ディレイトーン"
+            override val toneDelayMix = "ディレイミックス"
+            override val toneReverbEnable = "プレートリバーブ"
+            override val toneReverbDecay = "ディケイ"
+            override val toneReverbDamping = "ダンピング"
+            override val toneReverbMix = "リバーブミックス"
+            override val toneGearStagesHeader = "チャンネル / ゲイン切替"
+            override val tonePickBuiltInAmp = "アンプ一覧"
+            override val tonePickBuiltInPedal = "ペダル一覧"
+            override val tonePickBuiltInIr = "キャビ IR 一覧"
+            override val toneOpenTone3000 = "TONE3000 を開く"
+            override val toneImportLocalFile = "ファイル読込"
+            override val toneAuditionTitle = "ハンズフリー DI 試聴・録音"
+            override val toneAuditionSubtitle = "内蔵スタジオ DI リフのループ再生や 15 秒間のドライ音録音で音色を比較"
+            override val toneAuditionStop = "試聴停止"
+            override val toneAuditionJRock = "J-Rock"
+            override val toneAuditionLead = "リード"
+            override val toneAuditionBlues = "ブルース"
+            override val toneAuditionClean = "クリーン"
+            override val toneAuditionRecord = "DI 録音"
+            override val toneAuditionStopRec = "録音停止"
+            override val toneAuditionPlayRec = "録音再生"
+            override val toneIoSheetTitle = "オーディオ I/O・校正"
+            override val toneIoRouteHeader = "現在のオーディオルート"
+            override val toneIoOtgHintTitle = "USB オーディオ機器が認識されませんか？"
+            override val toneIoOtgHintBody = "OnePlus / ColorOS 端末では「設定 → その他の設定 → OTG 接続」をオンにしてから USB-C オーディオ機器を接続してください。"
+            override val toneIoInterfacePresets = "インターフェース校正プリセット"
+            override val toneIoChannelHeader = "楽器入力チャンネル"
+            override val toneIoBufferHeader = "バッファサイズ（遅延 / 安定性）"
+            override val toneIoDbuHeader = "インターフェース最大入力 (0 dBFS)"
+            override val toneIoCalibrateNamToggle = "NAM の input_level_dbu に自動校正"
+            override val toneIoSpeakerOverride = "スピーカー出力モニターを許可（注意）"
+            override val toneIoPerfHeader = "リアルタイム AAudio 状態"
+            override val toneIoPerfSummaryTpl = "モード {0} · 共有 {1} · バースト {2}f · 欠落 {3}"
+            override val toneAssetPickerAmpTitle = "アンプモデルを選択 (NAM)"
+            override val toneAssetPickerPedalTitle = "ペダルモデルを選択 (NAM)"
+            override val toneAssetPickerIrTitle = "キャビネット IR を選択 (.wav)"
+            override val toneAssetSectionCustom = "ダウンロード・読込済み"
+            override val toneAssetSectionBuiltIn = "内蔵 TonePack (NAM A2)"
+            override val toneFamilyStageCountTpl = "{0} 種類"
+            override val tone3000Title = "TONE3000 コミュニティ"
+            override val tone3000SetupTitle = "TONE3000 Publishable Key の設定"
+            override val tone3000SetupSubtitle = "tone3000.com の開発者設定で下記 Redirect URI を登録し、t3k_pub_ キーを入力してください。"
+            override val tone3000CopyRedirect = "URI をコピー"
+            override val tone3000KeyPlaceholder = "t3k_pub_..."
+            override val tone3000Connected = "TONE3000 接続済み"
+            override val tone3000SignIn = "OAuth でサインイン"
+            override val tone3000SignOut = "サインアウト"
+            override val tone3000WebPicker = "Web で音色選択"
+            override val tone3000SearchPlaceholder = "アンプ、ペダル、キャビ、アーティストを検索…"
+            override val tone3000FeedTrending = "人気"
+            override val tone3000FeedLatest = "新着"
+            override val tone3000FeedFavorites = "お気に入り"
+            override val tone3000FeedDownloaded = "DL済み"
+            override val toneFilterAll = "すべて"
+            override val toneFilterAmp = "アンプ"
+            override val toneFilterFullRig = "フルリグ"
+            override val toneFilterPedal = "ペダル"
+            override val toneFilterIR = "キャビIR"
+            override val tone3000QuickSearchHeader = "おすすめクイック検索（ぼっち / John Mayer）"
+            override val tone3000LoadingVariants = "モデル一覧を読み込み中…"
+            override val tone3000DownloadPackTpl = "まとめて DL ({0} 件)"
+            override val tone3000DownloadingPackProgressTpl = "ダウンロード中 {0}/{1}…"
+            override val tone3000LoadVariant = "読込"
+            override val tone3000Downloading = "取得中…"
+            override val tone3000PackLoadedBannerTpl = "「{0}」パック（{1} 件）を読み込みました"
+            override val tonePracticeGuitarOn = "ギターON"
+            override val tonePracticeGuitarOff = "ギター"
+            override val tonePracticeOpenStudio = "スタジオ"
+            override val tonePracticeGuitarLevel = "ギター音量"
+            override val tonePracticeBackingLevel = "伴奏音量"
+            override val tonePracticeBindTrack = "この曲に現在の音色を固定"
+            override val tonePracticeBoundBannerTpl = "この曲に「{0}」を固定しました"
+            override val tonePracticeUnboundBanner = "この曲の固定音色を解除しました"
+            override val toneArrangementTitle = "曲セクション音色アレンジ"
+            override val toneArrangementAutoSwitch = "自動切替"
+            override val toneArrangementEmptyHint = "波形の任意の位置で「分割」を押すと、セクションごとの自動音色切替や区間ループが使えます。"
+            override val toneArrangementImport = "読込"
+            override val toneArrangementExport = "書出"
+            override val practiceLoopModeOffShort = "オフ"
+            override val practiceLoopModeTrackShort = "全曲"
+            override val practiceLoopModeSectionShort = "区間"
+            override val practiceLoopModeOffFull = "ループオフ"
+            override val practiceLoopModeTrackFull = "全曲ループ"
+            override val practiceLoopModeSectionFull = "区間ループ"
+            override val practiceSplitSectionShort = "分割"
+            override val practiceSplitSectionHere = "この位置でセクション分割"
+            override val practiceSplitDisabledHint = "端や既存の区切りから 0.5 秒以上離して分割してください"
+            override val practiceSplitAddedBannerTpl = "{0} でセクション「{1}」を分割しました"
+            override val practiceSectionPickToneAction = "この区間の音色を指定"
+            override val practiceSectionRenameAction = "セクション名を変更"
+            override val practiceSectionRenamePlaceholder = "イントロ、Aメロ、サビ、ソロ…"
+            override val practiceSectionMergeDeleteAction = "統合して削除"
+            override val toneNoticeMicPermissionDenied = "マイク権限が拒否されました。ライブモニターとチューナーは使用できません（内蔵 DI 試聴は利用可能）"
+            override val toneNoticeMicFgsBlocked = "バックグラウンド音声サービスの起動が制限されました。アプリ画面から再度オンにしてください"
+            override val toneNoticeFileTooLarge = "ファイルが空または 64 MB の上限を超えています"
+            override val toneNoticeUnsupportedFile = "未対応の音色ファイルです。.nam または .wav を選択してください"
+            override val toneNoticeUnsupportedSchema = "未対応の共有ファイル形式です（.playtone または .playarr が必要）"
+            override val toneNoticePresetsImportedTpl = "{0} 件の音色プリセットを読み込みました"
+            override val toneNoticeArrangementsImportedTpl = "{0} 件の曲アレンジを読み込みました"
+            override val settingsToneCacheTitle = "音色モデルキャッシュ (NAM / IR)"
+            override val settingsToneCacheSubtitleTpl = "保存済みの音色モデル・IR：{0}（管理はアンプスタジオから）"
+            override val toneCopied = "コピー済"
+            override val toneDone = "完了"
         }
     }
 }

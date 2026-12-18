@@ -56,6 +56,7 @@ fun SettingsScreen(
     val s = LocalAppStrings.current
     val settings by viewModel.settings.collectAsState()
     val cacheBytes by viewModel.cacheSizeBytes.collectAsState()
+    val toneCacheBytes by viewModel.toneCacheSizeBytes.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
     val agentFeedbackEmail by viewModel.agentFeedbackEmail.collectAsState()
     val context = LocalContext.current
@@ -186,6 +187,26 @@ fun SettingsScreen(
                         }
                     },
                     onClick = { viewModel.clearLocalCaches() },
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
+                SettingsClickableRow(
+                    title = s.settingsToneCacheTitle,
+                    subtitle = s.fmt(s.settingsToneCacheSubtitleTpl, MiniPlayerViewModel.formatByteSize(toneCacheBytes)),
+                    trailing = {
+                        FilledTonalButton(
+                            onClick = {
+                                viewModel.setSettingsVisible(false)
+                                viewModel.selectTab(MainTab.TONE)
+                            },
+                            modifier = Modifier.defaultMinSize(minHeight = 44.dp),
+                        ) {
+                            Text(s.open)
+                        }
+                    },
+                    onClick = {
+                        viewModel.setSettingsVisible(false)
+                        viewModel.selectTab(MainTab.TONE)
+                    },
                 )
             }
 

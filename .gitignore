@@ -24,3 +24,5 @@ captures/
 
 # Git Worktrees
 .worktrees/
+
+app/.cxx/

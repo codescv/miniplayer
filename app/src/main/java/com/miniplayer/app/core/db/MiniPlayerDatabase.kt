@@ -13,6 +13,7 @@ import com.miniplayer.app.core.model.CountInMode
 import com.miniplayer.app.core.model.LyricsSource
 import com.miniplayer.app.core.model.MountState
 import com.miniplayer.app.core.model.PracticeBookmark
+import com.miniplayer.app.core.model.PracticeLoopMode
 import com.miniplayer.app.core.model.PracticeMath
 import com.miniplayer.app.core.model.PracticeState
 import com.miniplayer.app.core.model.StemMixConfig
@@ -336,6 +337,29 @@ internal object PracticeStateV5Schema {
     }
 }
 
+/**
+ * Amp Studio & 3-way Practice Loop Mode (DB v6) columns of `track_practice_states`.
+ * Pure JVM so v5->v6 migrations are testable without Android framework dependencies.
+ */
+internal object PracticeStateV6Schema {
+    val COLUMN_DDL: Map<String, String> = linkedMapOf(
+        "tone_preset_id" to "ALTER TABLE track_practice_states ADD COLUMN tone_preset_id TEXT",
+        "practice_loop_mode" to "ALTER TABLE track_practice_states ADD COLUMN practice_loop_mode TEXT NOT NULL DEFAULT 'OFF'",
+    )
+
+    fun missingColumnStatements(existingColumns: Set<String>): List<String> =
+        COLUMN_DDL.filterKeys { it !in existingColumns }.values.toList()
+
+    fun decodeToneFields(
+        state: PracticeState,
+        rawTonePresetId: String?,
+        rawPracticeLoopMode: String?,
+    ): PracticeState = state.copy(
+        tonePresetId = rawTonePresetId?.trim()?.takeIf { it.isNotEmpty() },
+        practiceLoopMode = PracticeLoopMode.fromStoredValue(rawPracticeLoopMode),
+    )
+}
+
 class MiniPlayerDatabase(
     context: Context,
     databaseName: String? = DATABASE_NAME,
@@ -343,7 +367,7 @@ class MiniPlayerDatabase(
 
     companion object {
         const val DATABASE_NAME = "miniplayer.db"
-        const val DATABASE_VERSION = 5
+        const val DATABASE_VERSION = 6
 
         val SCHEMA_STATEMENTS: List<String> = listOf(
             """
@@ -478,6 +502,8 @@ class MiniPlayerDatabase(
                 beats_per_bar INTEGER NOT NULL DEFAULT 4,
                 phrase_offset_bars INTEGER NOT NULL DEFAULT 0,
                 beat_grid_source INTEGER NOT NULL DEFAULT 0,
+                tone_preset_id TEXT,
+                practice_loop_mode TEXT NOT NULL DEFAULT 'OFF',
                 updated_at INTEGER NOT NULL
             )
             """.trimIndent(),
@@ -548,6 +574,10 @@ class MiniPlayerDatabase(
             // default to beat_grid_source = AUTO_LEGACY (0) and are lazily re-detected on next load.
             ensurePracticeStateV5Columns(db)
         }
+        if (oldVersion < 6) {
+            // v1.1.0 Amp Studio: additive tone preset binding & 3-way practice loop mode columns.
+            ensurePracticeStateV6Columns(db)
+        }
     }
 
     override fun onOpen(db: SQLiteDatabase) {
@@ -561,6 +591,7 @@ class MiniPlayerDatabase(
             }
             ensurePracticeStateV3Columns(db)
             ensurePracticeStateV5Columns(db)
+            ensurePracticeStateV6Columns(db)
         }
     }
 
@@ -568,6 +599,14 @@ class MiniPlayerDatabase(
     private fun ensurePracticeStateV5Columns(db: SQLiteDatabase) {
         val existingCols = listColumns(db, "track_practice_states") ?: return
         for (sql in PracticeStateV5Schema.missingColumnStatements(existingCols)) {
+            runCatching { db.execSQL(sql) }
+        }
+    }
+
+    /** Idempotent: adds any missing Amp Studio v6 columns (safe to call on every open). */
+    private fun ensurePracticeStateV6Columns(db: SQLiteDatabase) {
+        val existingCols = listColumns(db, "track_practice_states") ?: return
+        for (sql in PracticeStateV6Schema.missingColumnStatements(existingCols)) {
             runCatching { db.execSQL(sql) }
         }
     }
@@ -1350,6 +1389,8 @@ class SqliteMediaStoreBackend(
             put("beats_per_bar", state.beatsPerBar)
             put("phrase_offset_bars", state.phraseOffsetBars)
             put("beat_grid_source", state.beatGridSource.dbValue)
+            putNullableString("tone_preset_id", state.tonePresetId?.trim()?.takeIf { it.isNotEmpty() })
+            put("practice_loop_mode", state.practiceLoopMode.name)
             put("updated_at", nowMs)
         }
         db.insertWithOnConflict("track_practice_states", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
@@ -1761,32 +1802,39 @@ class SqliteMediaStoreBackend(
         val beatsPerBarIdx = c.getColumnIndex("beats_per_bar")
         val phraseOffsetIdx = c.getColumnIndex("phrase_offset_bars")
         val gridSourceIdx = c.getColumnIndex("beat_grid_source")
+        val tonePresetIdx = c.getColumnIndex("tone_preset_id")
+        val practiceLoopModeIdx = c.getColumnIndex("practice_loop_mode")
         val storedBpm = c.getInt(c.getColumnIndexOrThrow("bpm"))
-        return PracticeStateV5Schema.decodeGridFields(
+        val withV5 = PracticeStateV5Schema.decodeGridFields(
             state = PracticeState(
-            itemId = c.getLong(c.getColumnIndexOrThrow("item_id")),
-            practiceSpeed = c.getDouble(c.getColumnIndexOrThrow("practice_speed")).toFloat(),
-            pitchSemitones = c.getInt(c.getColumnIndexOrThrow("pitch_semitones")),
-            pitchCents = c.getInt(c.getColumnIndexOrThrow("pitch_cents")),
-            preserveFormants = if (preserveIdx >= 0 && !c.isNull(preserveIdx)) c.getInt(preserveIdx) != 0 else true,
-            bpm = storedBpm,
-            countInMode = CountInMode.fromStoredValue(c.getString(c.getColumnIndexOrThrow("count_in_mode"))),
-            preRollEnabled = c.getInt(c.getColumnIndexOrThrow("pre_roll_enabled")) != 0,
-            loopEnabled = c.getInt(c.getColumnIndexOrThrow("loop_enabled")) != 0,
-            activeAMs = c.optLong("active_a_ms"),
-            activeBMs = c.optLong("active_b_ms"),
-            barSnapEnabled = if (barSnapIdx >= 0 && !c.isNull(barSnapIdx)) c.getInt(barSnapIdx) != 0 else true,
-            firstDownbeatMs = if (downbeatIdx >= 0 && !c.isNull(downbeatIdx)) c.getLong(downbeatIdx) else 0L,
-            stemMix = if (stemMixIdx >= 0 && !c.isNull(stemMixIdx)) StemMixConfig.fromStorageString(c.getString(stemMixIdx)) else StemMixConfig(),
-            videoMirror = c.getInt(c.getColumnIndexOrThrow("video_mirror")) != 0,
-            videoZoom = c.getDouble(c.getColumnIndexOrThrow("video_zoom")).toFloat(),
-            hudDockTop = c.getInt(c.getColumnIndexOrThrow("hud_dock_top")) != 0,
-            videoSeekMode = runCatching { VideoSeekMode.valueOf(c.getString(c.getColumnIndexOrThrow("video_seek_mode"))) }.getOrDefault(VideoSeekMode.AUTO),
+                itemId = c.getLong(c.getColumnIndexOrThrow("item_id")),
+                practiceSpeed = c.getDouble(c.getColumnIndexOrThrow("practice_speed")).toFloat(),
+                pitchSemitones = c.getInt(c.getColumnIndexOrThrow("pitch_semitones")),
+                pitchCents = c.getInt(c.getColumnIndexOrThrow("pitch_cents")),
+                preserveFormants = if (preserveIdx >= 0 && !c.isNull(preserveIdx)) c.getInt(preserveIdx) != 0 else true,
+                bpm = storedBpm,
+                countInMode = CountInMode.fromStoredValue(c.getString(c.getColumnIndexOrThrow("count_in_mode"))),
+                preRollEnabled = c.getInt(c.getColumnIndexOrThrow("pre_roll_enabled")) != 0,
+                loopEnabled = c.getInt(c.getColumnIndexOrThrow("loop_enabled")) != 0,
+                activeAMs = c.optLong("active_a_ms"),
+                activeBMs = c.optLong("active_b_ms"),
+                barSnapEnabled = if (barSnapIdx >= 0 && !c.isNull(barSnapIdx)) c.getInt(barSnapIdx) != 0 else true,
+                firstDownbeatMs = if (downbeatIdx >= 0 && !c.isNull(downbeatIdx)) c.getLong(downbeatIdx) else 0L,
+                stemMix = if (stemMixIdx >= 0 && !c.isNull(stemMixIdx)) StemMixConfig.fromStorageString(c.getString(stemMixIdx)) else StemMixConfig(),
+                videoMirror = c.getInt(c.getColumnIndexOrThrow("video_mirror")) != 0,
+                videoZoom = c.getDouble(c.getColumnIndexOrThrow("video_zoom")).toFloat(),
+                hudDockTop = c.getInt(c.getColumnIndexOrThrow("hud_dock_top")) != 0,
+                videoSeekMode = runCatching { VideoSeekMode.valueOf(c.getString(c.getColumnIndexOrThrow("video_seek_mode"))) }.getOrDefault(VideoSeekMode.AUTO),
             ),
             rawBpmPrecise = if (bpmPreciseIdx >= 0 && !c.isNull(bpmPreciseIdx)) c.getDouble(bpmPreciseIdx) else null,
             rawBeatsPerBar = if (beatsPerBarIdx >= 0 && !c.isNull(beatsPerBarIdx)) c.getInt(beatsPerBarIdx) else null,
             rawPhraseOffsetBars = if (phraseOffsetIdx >= 0 && !c.isNull(phraseOffsetIdx)) c.getInt(phraseOffsetIdx) else null,
             rawSourceDbValue = if (gridSourceIdx >= 0 && !c.isNull(gridSourceIdx)) c.getInt(gridSourceIdx) else null,
+        )
+        return PracticeStateV6Schema.decodeToneFields(
+            state = withV5,
+            rawTonePresetId = if (tonePresetIdx >= 0 && !c.isNull(tonePresetIdx)) c.getString(tonePresetIdx) else null,
+            rawPracticeLoopMode = if (practiceLoopModeIdx >= 0 && !c.isNull(practiceLoopModeIdx)) c.getString(practiceLoopModeIdx) else null,
         )
     }
 
@@ -2242,7 +2290,7 @@ internal class InMemoryMediaStoreBackend : MediaStoreBackend {
     override fun getPracticeState(itemId: Long): PracticeState = synchronized(lock) {
         val s = practiceStates[itemId] ?: return@synchronized PracticeState(itemId = itemId)
         // Mirror the SQLite read path: bpm_precise NULL/<=0 falls back to bpm.toDouble().
-        PracticeStateV5Schema.decodeGridFields(
+        val withV5 = PracticeStateV5Schema.decodeGridFields(
             state = s.copy(
                 countInMode = s.countInMode.normalizeBeatOnly(),
                 stemMix = s.stemMix.sanitized(),
@@ -2251,6 +2299,11 @@ internal class InMemoryMediaStoreBackend : MediaStoreBackend {
             rawBeatsPerBar = s.beatsPerBar,
             rawPhraseOffsetBars = s.phraseOffsetBars,
             rawSourceDbValue = s.beatGridSource.dbValue,
+        )
+        PracticeStateV6Schema.decodeToneFields(
+            state = withV5,
+            rawTonePresetId = s.tonePresetId,
+            rawPracticeLoopMode = s.practiceLoopMode.name,
         )
     }
 
@@ -2261,6 +2314,8 @@ internal class InMemoryMediaStoreBackend : MediaStoreBackend {
             practiceStates[state.itemId] = PracticeStateV5Schema.normalizeForStorage(state).copy(
                 countInMode = state.countInMode.normalizeBeatOnly(),
                 stemMix = roundTrippedStem,
+                tonePresetId = state.tonePresetId?.trim()?.takeIf { it.isNotEmpty() },
+                practiceLoopMode = PracticeLoopMode.fromStoredValue(state.practiceLoopMode.name),
             )
         }
     }

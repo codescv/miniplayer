@@ -265,6 +265,17 @@ interface LanWebStrings {
     val toastBookmarkDeleted: String
     val toastPracticeStateSaved: String
 
+    // Tone Interchange (PlayTone .playtone / .playarr)
+    val toneCardTitle: String
+    val toneCardSubtitle: String
+    val toneExportPresetsBtn: String
+    val toneExportPresetsEmbedBtn: String
+    val toneImportPresetsBtn: String
+    val toneExportArrangementsBtn: String
+    val toneImportArrangementsBtn: String
+    val toneToastPresetsImportedTpl: String
+    val toneToastArrangementsImportedTpl: String
+
     fun toJsMap(): Map<String, String> = linkedMapOf(
         "scanningCountTpl" to scanningCountTpl,
         "statSummaryTpl" to statSummaryTpl,
@@ -432,6 +443,8 @@ interface LanWebStrings {
         "toastBookmarkSavedTpl" to toastBookmarkSavedTpl,
         "toastBookmarkDeleted" to toastBookmarkDeleted,
         "toastPracticeStateSaved" to toastPracticeStateSaved,
+        "toneToastPresetsImportedTpl" to toneToastPresetsImportedTpl,
+        "toneToastArrangementsImportedTpl" to toneToastArrangementsImportedTpl,
     )
 
     companion object {
@@ -694,6 +707,16 @@ interface LanWebStrings {
             override val toastBookmarkSavedTpl = "已保存段落书签: {0}"
             override val toastBookmarkDeleted = "已删除书签"
             override val toastPracticeStateSaved = "练习参数已同步到手机数据库"
+
+            override val toneCardTitle = "音色预设与曲目编排 (.playtone / .playarr)"
+            override val toneCardSubtitle = "与 iOS / Android 双向导入导出纯音色预设与曲目段落编排，导入后立即同步手机音色室"
+            override val toneExportPresetsBtn = "导出预设 (.playtone)"
+            override val toneExportPresetsEmbedBtn = "含自定义模型导出"
+            override val toneImportPresetsBtn = "导入 .playtone"
+            override val toneExportArrangementsBtn = "导出编排 (.playarr)"
+            override val toneImportArrangementsBtn = "导入 .playarr"
+            override val toneToastPresetsImportedTpl = "已导入 {0} 个音色预设（自定义资产 {1} 个）"
+            override val toneToastArrangementsImportedTpl = "已导入 {0} 份曲目段落编排"
         }
 
         val EN: LanWebStrings = object : LanWebStrings {
@@ -949,6 +972,16 @@ interface LanWebStrings {
             override val toastBookmarkSavedTpl = "Saved bookmark: {0}"
             override val toastBookmarkDeleted = "Bookmark deleted"
             override val toastPracticeStateSaved = "Practice settings synced to phone database"
+
+            override val toneCardTitle = "Tone Presets & Arrangements (.playtone / .playarr)"
+            override val toneCardSubtitle = "Import and export cross-platform tone presets and song tone arrangements directly to your phone's Amp Studio"
+            override val toneExportPresetsBtn = "Export Presets (.playtone)"
+            override val toneExportPresetsEmbedBtn = "Export + Embedded Assets"
+            override val toneImportPresetsBtn = "Import .playtone"
+            override val toneExportArrangementsBtn = "Export Arrangements (.playarr)"
+            override val toneImportArrangementsBtn = "Import .playarr"
+            override val toneToastPresetsImportedTpl = "Imported {0} tone presets ({1} custom assets)"
+            override val toneToastArrangementsImportedTpl = "Imported {0} song arrangements"
         }
 
         val JA: LanWebStrings = object : LanWebStrings {
@@ -1204,6 +1237,16 @@ interface LanWebStrings {
             override val toastBookmarkSavedTpl = "ブックマークを保存しました: {0}"
             override val toastBookmarkDeleted = "ブックマークを削除しました"
             override val toastPracticeStateSaved = "練習設定をスマホのデータベースへ同期しました"
+
+            override val toneCardTitle = "音色プリセット・曲アレンジ (.playtone / .playarr)"
+            override val toneCardSubtitle = "iOS / Android 間で音色プリセットと曲セクションアレンジを入出力し、スマホのアンプスタジオへ即時反映"
+            override val toneExportPresetsBtn = "プリセット書出 (.playtone)"
+            override val toneExportPresetsEmbedBtn = "モデル同梱で書出"
+            override val toneImportPresetsBtn = ".playtone を読込"
+            override val toneExportArrangementsBtn = "アレンジ書出 (.playarr)"
+            override val toneImportArrangementsBtn = ".playarr を読込"
+            override val toneToastPresetsImportedTpl = "{0} 件の音色プリセットを読み込みました（カスタム資産 {1} 件）"
+            override val toneToastArrangementsImportedTpl = "{0} 件の曲アレンジを読み込みました"
         }
     }
 }

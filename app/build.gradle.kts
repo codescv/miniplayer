@@ -10,13 +10,34 @@ plugins {
 android {
     namespace = "com.miniplayer.app"
     compileSdk = 35
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.miniplayer.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10019
-        versionName = "1.0.19"
+        versionCode = 10100
+        versionName = "1.1.0"
+
+        ndk {
+            // Intentional APK-size optimization: drops x86/x86_64 shipped by onnxruntime-android
+            // and targets physical Android handsets (OnePlus 13T arm64-v8a + legacy armeabi-v7a).
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf(
+                    "-std=c++20",
+                    "-O3",
+                    "-fno-math-errno",
+                    "-fno-trapping-math",
+                    "-fvisibility=hidden",
+                    "-D__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__",
+                    "-Werror=unguarded-availability",
+                )
+                arguments += listOf("-DANDROID_STL=c++_static")
+            }
+        }
 
         val apiBase = System.getenv("MINIPLAYER_UPDATE_API_BASE")
             ?.takeIf { it.isNotBlank() }
@@ -51,6 +72,13 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
         }
     }
 

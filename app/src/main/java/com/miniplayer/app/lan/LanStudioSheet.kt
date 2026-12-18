@@ -8,6 +8,8 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -76,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import com.miniplayer.app.core.CoreRegistry
 import com.miniplayer.app.core.MiniPlayerCoreProvider
 import com.miniplayer.app.core.i18n.AppStrings
+import com.miniplayer.app.core.tone.GuitarRigHolder
 import com.miniplayer.app.ui.LocalAppStrings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -293,10 +296,23 @@ class LanStudioController(
             sessionPin = pin,
             currentlyPlayingItemIdProvider = { currentlyPlayingItemIdProvider() },
         )
+        val guitarRig = GuitarRigHolder.getOrCreate(appContext)
+        val mainHandler = Handler(Looper.getMainLooper())
         val instance = LanStudioServer(
             config = cfg,
             core = coreProvider(),
             storage = storageGateway,
+            toneStore = guitarRig.store,
+            onTonePresetsImported = { selectId ->
+                mainHandler.post {
+                    guitarRig.reloadFromStore(selectPresetId = selectId)
+                }
+            },
+            onToneArrangementsImported = {
+                mainHandler.post {
+                    guitarRig.reloadArrangementsFromStore()
+                }
+            },
         )
         try {
             instance.start()

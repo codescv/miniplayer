@@ -5,7 +5,9 @@
 
 package com.miniplayer.app.ui
 
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -16,17 +18,21 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.TrendingFlat
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -46,10 +52,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.miniplayer.app.core.i18n.AppStrings
 import com.miniplayer.app.core.model.*
+import com.miniplayer.app.core.tone.GuitarRigController
+import com.miniplayer.app.core.tone.SongToneArrangement
+import com.miniplayer.app.core.tone.SongToneSection
+import com.miniplayer.app.core.tone.TonePackCatalog
 import com.miniplayer.app.player.AbLoopUiState
 import com.miniplayer.app.player.PracticeLoopEngine
 import com.miniplayer.app.player.StemAnalysisState
 import com.miniplayer.app.ui.theme.tnum
+import com.miniplayer.app.ui.tone.PracticeToneStrip
+import com.miniplayer.app.ui.tone.ToneAccent
+import com.miniplayer.app.ui.tone.ToneBadgeDot
+import com.miniplayer.app.ui.tone.TonePresetPickerSheet
+import com.miniplayer.app.ui.tone.ToneQuickInlinePanel
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -71,6 +86,8 @@ fun WaveformLoopRuler(
     beatGrid: BeatGrid? = null,
     barSnapEnabled: Boolean = false,
     onDragLoopPointsWithHandle: ((aMs: Long, bMs: Long, commitPersist: Boolean, draggingHandle: String?) -> Unit)? = null,
+    sections: List<SongToneSection> = emptyList(),
+    practiceLoopMode: PracticeLoopMode = PracticeLoopMode.OFF,
 ) {
     val s = LocalAppStrings.current
     val safeDuration = durationMs.coerceAtLeast(1L)
@@ -80,13 +97,25 @@ fun WaveformLoopRuler(
     var dragTempBMs by remember { mutableLongStateOf(activeBMs ?: safeDuration) }
     var dragGrabOffsetPx by remember { mutableFloatStateOf(0f) }
 
+    val hasMultipleSections = sections.size > 1
+    val effectiveLoopMode = practiceLoopMode.resolved(hasMultipleSections)
+    val showAbHandles = effectiveLoopMode == PracticeLoopMode.OFF
+
     val currentActiveAMs by rememberUpdatedState(activeAMs)
     val currentActiveBMs by rememberUpdatedState(activeBMs)
+    val currentShowAbHandles by rememberUpdatedState(showAbHandles)
     val currentBeatGrid by rememberUpdatedState(beatGrid)
     val currentBarSnapEnabled by rememberUpdatedState(barSnapEnabled)
     val currentOnDragLoopPoints by rememberUpdatedState(onDragLoopPoints)
     val currentOnDragLoopPointsWithHandle by rememberUpdatedState(onDragLoopPointsWithHandle)
     val currentOnSeek by rememberUpdatedState(onSeek)
+
+    val activeSection = remember(sections, positionMs, safeDuration) {
+        if (sections.size > 1) SongToneArrangement.sectionForLooping(sections, positionMs, safeDuration) else null
+    }
+    val activeSectionRange = remember(activeSection, sections, safeDuration) {
+        activeSection?.let { SongToneArrangement.resolvedRange(it, sections, safeDuration) }
+    }
 
     val barBoundaries = remember(beatGrid, safeDuration) {
         if (beatGrid != null && durationMs > 0L) {
@@ -144,7 +173,35 @@ fun WaveformLoopRuler(
                 style = MaterialTheme.typography.labelMedium.tnum(),
                 color = MaterialTheme.colorScheme.primary,
             )
-            if (shownAMs != null) {
+            if (!showAbHandles) {
+                val modeLabel = when (effectiveLoopMode) {
+                    PracticeLoopMode.SECTION -> {
+                        if (activeSection != null && activeSectionRange != null) {
+                            "${activeSection.label} · ${PracticeMath.formatTimeMs(activeSectionRange.first, true)}–${PracticeMath.formatTimeMs(activeSectionRange.last, true)}"
+                        } else {
+                            s.practiceLoopModeSectionFull
+                        }
+                    }
+                    PracticeLoopMode.TRACK -> {
+                        if (activeSection != null) {
+                            "${s.practiceLoopModeTrackFull} · ${activeSection.label}"
+                        } else {
+                            s.practiceLoopModeTrackFull
+                        }
+                    }
+                    PracticeLoopMode.OFF -> ""
+                }
+                if (modeLabel.isNotEmpty()) {
+                    Text(
+                        text = modeLabel,
+                        style = MaterialTheme.typography.labelMedium.tnum(),
+                        fontWeight = FontWeight.SemiBold,
+                        color = ToneAccent.accentText(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else if (shownAMs != null) {
                 val loopLabel = buildString {
                     append("A ${PracticeMath.formatTimeMs(shownAMs, includeTenths = true)}")
                     if (shownBMs != null) {
@@ -172,6 +229,15 @@ fun WaveformLoopRuler(
                     maxLines = 1,
                     softWrap = false,
                 )
+            } else if (hasMultipleSections && activeSection != null && activeSectionRange != null) {
+                Text(
+                    text = "${activeSection.label} · ${PracticeMath.formatTimeMs(activeSectionRange.first, true)}–${PracticeMath.formatTimeMs(activeSectionRange.last, true)}",
+                    style = MaterialTheme.typography.labelMedium.tnum(),
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             Text(
                 text = PracticeMath.formatTimeMs(durationMs, includeTenths = true),
@@ -182,8 +248,8 @@ fun WaveformLoopRuler(
 
         Spacer(Modifier.height(4.dp))
 
-        // 44dp Waveform + 32dp Pill Handle Gutter when A/B markers are present
-        val hasAnyPoint = shownAMs != null
+        // 44dp Waveform + 32dp Pill Handle Gutter when A/B markers are shown (mode == OFF)
+        val hasAnyPoint = showAbHandles && shownAMs != null
         val canvasHeight = if (hasAnyPoint) 76.dp else 48.dp
 
         Canvas(
@@ -205,7 +271,7 @@ fun WaveformLoopRuler(
                         onDragStart = { startOffset ->
                             val aMs = currentActiveAMs
                             val bMs = currentActiveBMs
-                            if (aMs != null && bMs != null) {
+                            if (currentShowAbHandles && aMs != null && bMs != null) {
                                 val aX = (aMs.toFloat() / safeDuration) * widthPx
                                 val bX = (bMs.toFloat() / safeDuration) * widthPx
                                 val hitRadius = 44.dp.toPx()
@@ -298,14 +364,24 @@ fun WaveformLoopRuler(
             val playFrac = (positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
             val playX = playFrac * w
 
-            // 1. Highlighted A-B region background
-            if (shownAMs != null && shownBMs != null) {
+            // 1. Highlighted A-B region background (when mode == OFF) or Active Section glow (> 1 section)
+            if (showAbHandles && shownAMs != null && shownBMs != null) {
                 val aX = (shownAMs.toFloat() / safeDuration) * w
                 val bX = (shownBMs.toFloat() / safeDuration) * w
                 drawRoundRect(
                     color = loopFillColor,
                     topLeft = Offset(aX, 0f),
                     size = Size((bX - aX).coerceAtLeast(2f), waveHeight),
+                    cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
+                )
+            } else if (hasMultipleSections && activeSectionRange != null) {
+                val sx = (activeSectionRange.first.toFloat() / safeDuration) * w
+                val ex = (activeSectionRange.last.toFloat() / safeDuration) * w
+                val fillAlpha = if (effectiveLoopMode == PracticeLoopMode.SECTION) 0.24f else 0.11f
+                drawRoundRect(
+                    color = ToneAccent.Coral.copy(alpha = fillAlpha),
+                    topLeft = Offset(sx, 0f),
+                    size = Size((ex - sx).coerceAtLeast(2f), waveHeight),
                     cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
                 )
             }
@@ -349,11 +425,16 @@ fun WaveformLoopRuler(
                 val x = i * slotW + (slotW - barW) * 0.5f
                 val y = (waveHeight - barH) * 0.5f
                 val inPlayed = x <= playX
-                val inLoop = shownAMs != null && shownBMs != null &&
+                val inLoop = showAbHandles && shownAMs != null && shownBMs != null &&
                     x >= (shownAMs.toFloat() / safeDuration) * w &&
                     x <= (shownBMs.toFloat() / safeDuration) * w
+                val inActiveSectionLoop = effectiveLoopMode == PracticeLoopMode.SECTION &&
+                    activeSectionRange != null &&
+                    x >= (activeSectionRange.first.toFloat() / safeDuration) * w &&
+                    x <= (activeSectionRange.last.toFloat() / safeDuration) * w
                 val color = when {
                     inLoop && loopEnabled -> loopEdgeColor
+                    inActiveSectionLoop -> ToneAccent.Coral.copy(alpha = if (inPlayed) 0.96f else 0.72f)
                     inPlayed -> primaryColor
                     else -> inactiveBarColor
                 }
@@ -363,6 +444,31 @@ fun WaveformLoopRuler(
                     size = Size(barW, barH),
                     cornerRadius = CornerRadius(barW / 2f, barW / 2f),
                 )
+            }
+
+            // 2b. Coral section divider lines + bottom cut notches for multi-section tracks
+            if (hasMultipleSections) {
+                val dividerStroke = 1.8.dp.toPx()
+                val notchHalf = 3.5.dp.toPx()
+                val notchH = 5.dp.toPx()
+                for (sec in sections) {
+                    val bMs = sec.startMs
+                    if (bMs <= 0L || bMs >= safeDuration) continue
+                    val bx = (bMs.toFloat() / safeDuration) * w
+                    drawLine(
+                        color = ToneAccent.Coral,
+                        start = Offset(bx, 0f),
+                        end = Offset(bx, waveHeight),
+                        strokeWidth = dividerStroke,
+                    )
+                    val notch = Path().apply {
+                        moveTo(bx, waveHeight - notchH)
+                        lineTo(bx - notchHalf, waveHeight)
+                        lineTo(bx + notchHalf, waveHeight)
+                        close()
+                    }
+                    drawPath(notch, color = ToneAccent.Coral)
+                }
             }
 
             // 3. Playhead vertical cursor
@@ -428,7 +534,7 @@ fun WaveformLoopRuler(
                 )
             }
 
-            if (shownAMs != null && shownBMs != null) {
+            if (showAbHandles && shownAMs != null && shownBMs != null) {
                 val aLineX = ((shownAMs.toFloat() / safeDuration) * w)
                     .coerceIn(1.dp.toPx(), (w - 1.dp.toPx()).coerceAtLeast(1.dp.toPx()))
                 val bLineX = ((shownBMs.toFloat() / safeDuration) * w)
@@ -467,7 +573,7 @@ fun WaveformLoopRuler(
                     label = "B",
                     isDragging = draggingHandle == "B",
                 )
-            } else if (shownAMs != null) {
+            } else if (showAbHandles && shownAMs != null) {
                 val aLineX = ((shownAMs.toFloat() / safeDuration) * w)
                     .coerceIn(1.dp.toPx(), (w - 1.dp.toPx()).coerceAtLeast(1.dp.toPx()))
                 val aThumbX = aLineX.coerceIn(pillHalfW, (w - pillHalfW).coerceAtLeast(pillHalfW))
@@ -694,6 +800,292 @@ private enum class ExpandedDeckDrawer {
     NONE,
     PITCH_SHIFT,
     STEM_MIXER,
+    TONE,
+}
+
+/**
+ * Horizontal timed section chips beneath `WaveformLoopRuler` when a track has > 1 arrangement section.
+ * Tap jumps to the section; long-press assigns a tone preset, renames, or merges & removes the section.
+ */
+@Composable
+fun PracticeSectionsRow(
+    sections: List<SongToneSection>,
+    activeSectionId: String?,
+    durationMs: Long,
+    controller: GuitarRigController,
+    onJumpSection: (SongToneSection) -> Unit,
+    onImportInterchangeUri: (Uri) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (sections.size <= 1) return
+    val s = LocalAppStrings.current
+    val state by controller.uiState.collectAsState()
+    var pickingToneForSection by remember { mutableStateOf<SongToneSection?>(null) }
+    var renamingSection by remember { mutableStateOf<SongToneSection?>(null) }
+    var renameText by remember { mutableStateOf("") }
+
+    LazyRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        items(sections, key = { it.id }) { sec ->
+            val isActive = sec.id == activeSectionId
+            var menuExpanded by remember { mutableStateOf(false) }
+            val range = SongToneArrangement.resolvedRange(sec, sections, durationMs)
+            val rangeText = if (range != null) {
+                "${PracticeMath.formatTimeMs(range.first)}–${PracticeMath.formatTimeMs(range.last)}"
+            } else {
+                PracticeMath.formatTimeMs(sec.startMs)
+            }
+
+            Box {
+                Surface(
+                    shape = CircleShape,
+                    color = if (isActive) ToneAccent.Coral else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(
+                        0.75.dp,
+                        if (isActive) Color.White.copy(alpha = 0.28f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                    ),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .combinedClickable(
+                            onClick = { onJumpSection(sec) },
+                            onLongClick = { menuExpanded = true },
+                        ),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        ToneBadgeDot(
+                            color = if (isActive) Color.White else ToneAccent.Coral,
+                            sizeDp = 5.5f,
+                        )
+                        Text(
+                            text = sec.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isActive) Color.White else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = rangeText,
+                            style = MaterialTheme.typography.labelSmall.tnum(),
+                            color = if (isActive) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                }
+
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(s.practiceSectionPickToneAction) },
+                        leadingIcon = { Icon(Icons.Outlined.Tune, contentDescription = null) },
+                        onClick = {
+                            menuExpanded = false
+                            pickingToneForSection = sec
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(s.practiceSectionRenameAction) },
+                        leadingIcon = { Icon(Icons.Outlined.Edit, contentDescription = null) },
+                        onClick = {
+                            menuExpanded = false
+                            renameText = sec.label
+                            renamingSection = sec
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(s.practiceSectionMergeDeleteAction, color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Outlined.DeleteOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            controller.deleteArrangementSection(sec.id)
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    pickingToneForSection?.let { sec ->
+        val matched = sec.presetId?.let { id ->
+            val norm = TonePackCatalog.canonicalUuid(id)
+            state.presets.firstOrNull { TonePackCatalog.canonicalUuid(it.id) == norm }
+        }
+        TonePresetPickerSheet(
+            controller = controller,
+            onDismiss = { pickingToneForSection = null },
+            onImportInterchangeUri = onImportInterchangeUri,
+            initialCustomTab = matched?.let { !it.isBuiltIn } ?: false,
+            selectedPresetId = sec.presetId,
+            onSelectPreset = { preset -> controller.updateArrangementSectionPreset(sec.id, preset) },
+        )
+    }
+
+    renamingSection?.let { sec ->
+        AlertDialog(
+            onDismissRequest = { renamingSection = null },
+            title = { Text(s.practiceSectionRenameAction) },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    placeholder = { Text(s.practiceSectionRenamePlaceholder) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (renameText.isNotBlank()) {
+                            controller.renameArrangementSection(sec.id, renameText.trim())
+                            renamingSection = null
+                        }
+                    },
+                    enabled = renameText.isNotBlank(),
+                ) { Text(s.save) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingSection = null }) { Text(s.cancel) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun PracticeLoopAndSplitStrip(
+    practiceLoopMode: PracticeLoopMode,
+    hasMultipleSections: Boolean,
+    canSplit: Boolean,
+    onSelectLoopMode: (PracticeLoopMode) -> Unit,
+    onSplitHere: () -> Unit,
+) {
+    val s = LocalAppStrings.current
+    val activeMode = practiceLoopMode.resolved(hasMultipleSections)
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // 3-Way PracticeLoopMode Segmented Capsule: OFF / TRACK / SECTION (> 1 section)
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+            modifier = Modifier
+                .weight(1f)
+                .height(38.dp),
+        ) {
+            Row(
+                modifier = Modifier.padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val modes = listOf(
+                    Triple(PracticeLoopMode.OFF, Icons.AutoMirrored.Outlined.TrendingFlat, true),
+                    Triple(PracticeLoopMode.TRACK, Icons.Outlined.RepeatOne, true),
+                    Triple(PracticeLoopMode.SECTION, Icons.Outlined.Repeat, hasMultipleSections),
+                )
+                modes.forEach { (mode, icon, enabled) ->
+                    val selected = activeMode == mode
+                    val highlightCoral = selected && mode != PracticeLoopMode.OFF
+                    Surface(
+                        shape = CircleShape,
+                        color = when {
+                            highlightCoral -> ToneAccent.Coral
+                            selected -> MaterialTheme.colorScheme.surfaceContainerHighest
+                            else -> Color.Transparent
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .alpha(if (enabled) 1f else 0.36f)
+                            .clip(CircleShape)
+                            .clickable(enabled = enabled) { onSelectLoopMode(mode) },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = s.practiceLoopModeFullLabel(mode),
+                                tint = when {
+                                    highlightCoral -> Color.White
+                                    selected -> MaterialTheme.colorScheme.onSurface
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                text = s.practiceLoopModeShortLabel(mode),
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                color = when {
+                                    highlightCoral -> Color.White
+                                    selected -> MaterialTheme.colorScheme.onSurface
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Playhead Split Section Button (>= 500ms guard)
+        Surface(
+            shape = CircleShape,
+            color = if (canSplit) ToneAccent.Coral.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(
+                0.75.dp,
+                if (canSplit) ToneAccent.Coral.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+            ),
+            modifier = Modifier
+                .height(38.dp)
+                .alpha(if (canSplit) 1f else 0.38f)
+                .clip(CircleShape)
+                .clickable(enabled = canSplit, onClick = onSplitHere),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.ContentCut,
+                    contentDescription = s.practiceSplitSectionHere,
+                    tint = if (canSplit) ToneAccent.accentText() else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = s.practiceSplitSectionShort,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (canSplit) ToneAccent.accentText() else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
 }
 
 /**
@@ -719,11 +1111,22 @@ fun PracticeDeck(
     onToggleKeepScreenOn: () -> Unit = {},
     onSaveNewBookmark: (label: String) -> Unit = {},
     beatGridControls: BeatGridControls = BeatGridControls(),
+    durationMs: Long = 0L,
+    guitarRigController: GuitarRigController? = null,
+    onOpenAmpStudio: () -> Unit = {},
+    onImportInterchangeUri: (Uri, Boolean) -> Unit = { _, _ -> },
+    onEmitMessage: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val s = LocalAppStrings.current
     var expandedDrawer by remember { mutableStateOf(ExpandedDeckDrawer.NONE) }
     var showBpmDrawer by remember { mutableStateOf(false) }
     var showPresetSaveSheet by remember { mutableStateOf(false) }
+
+    val guitarUiState = guitarRigController?.uiState?.collectAsState()?.value
+    val sections = guitarUiState?.currentTrackArrangement?.sections.orEmpty()
+    val hasMultipleSections = sections.size > 1
+    val canSplitHere = guitarRigController?.canSplitSectionAt(currentPositionMs, durationMs) == true
 
     val bpmBarVisible = showBpmDrawer
 
@@ -738,6 +1141,37 @@ fun PracticeDeck(
                 .padding(horizontal = 10.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // === Row 0 (when Amp Rig is wired): 3-Way PracticeLoopMode + Playhead Split Button ===
+            if (guitarRigController != null) {
+                PracticeLoopAndSplitStrip(
+                    practiceLoopMode = practiceState.practiceLoopMode,
+                    hasMultipleSections = hasMultipleSections,
+                    canSplit = canSplitHere,
+                    onSelectLoopMode = { mode ->
+                        loopEngine.setPracticeLoopMode(
+                            mode = mode,
+                            sections = sections,
+                            positionMs = currentPositionMs,
+                            durationMs = durationMs,
+                        )
+                    },
+                    onSplitHere = {
+                        val created = guitarRigController.splitArrangementSectionAtPlayhead(
+                            overridePositionMs = currentPositionMs,
+                            overrideDurationMs = durationMs,
+                        )
+                        if (created != null) {
+                            onEmitMessage(
+                                s.fmt(
+                                    s.practiceSplitAddedBannerTpl,
+                                    PracticeMath.formatTimeMs(currentPositionMs, includeTenths = true),
+                                    created.label,
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
             // === Row 1: Unified A-B Loop & Save Bookmark Strip ===
             AbControlStrip(
                 abUiState = loopEngine.abUiState,
@@ -809,6 +1243,21 @@ fun PracticeDeck(
                 onToggleVideoMirror = { loopEngine.toggleVideoMirror() },
             )
 
+            // === Row 3: Live Guitar Tone Strip ===
+            if (guitarRigController != null) {
+                PracticeToneStrip(
+                    controller = guitarRigController,
+                    expanded = expandedDrawer == ExpandedDeckDrawer.TONE,
+                    onToggleExpanded = {
+                        expandedDrawer = if (expandedDrawer == ExpandedDeckDrawer.TONE) {
+                            ExpandedDeckDrawer.NONE
+                        } else {
+                            ExpandedDeckDrawer.TONE
+                        }
+                    },
+                )
+            }
+
             // Inline BPM, Tap Tempo, Auto-Detect & Bar-Snap Calibration Bar
             AnimatedVisibility(visible = bpmBarVisible) {
                 BpmQuickBar(
@@ -857,6 +1306,20 @@ fun PracticeDeck(
                     onToggleStemSolo = { stem -> loopEngine.toggleStemSolo(stem) },
                     onResetStemMix = { loopEngine.resetStemMix() },
                 )
+            }
+
+            // Inline Guitar Tone Quick Panel (Preset Picker, Mix 0-150%, Pin Track, Song Sections)
+            if (guitarRigController != null) {
+                AnimatedVisibility(visible = expandedDrawer == ExpandedDeckDrawer.TONE) {
+                    ToneQuickInlinePanel(
+                        controller = guitarRigController,
+                        currentPositionMs = currentPositionMs,
+                        durationMs = durationMs,
+                        onOpenAmpStudio = onOpenAmpStudio,
+                        onImportInterchangeUri = onImportInterchangeUri,
+                        onEmitMessage = onEmitMessage,
+                    )
+                }
             }
         }
     }

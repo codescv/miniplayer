@@ -82,6 +82,8 @@ fun NowPlayingSheet(
         )
     }
     val stemAnalysisState by viewModel.stemAnalysisState.collectAsStateWithLifecycle()
+    val guitarUiState by viewModel.guitarRigController.uiState.collectAsState()
+    val arrangementSections = guitarUiState.currentTrackArrangement?.sections.orEmpty()
 
     val playerController = viewModel.playerController
     val loopEngine = playerController.loopEngine
@@ -597,11 +599,12 @@ fun NowPlayingSheet(
                                 }
                             }
 
-                            // 44dp Waveform + Precision A-B Waterdrop Handles + Bar Tick Grid
+                            // 44dp Waveform + Precision A-B Waterdrop Handles + Section Dividers + Bar Tick Grid
+                            val effectiveDurationMs = maxOf(snapshot.durationMs, item.durationMs)
                             WaveformLoopRuler(
                                 waveformBars = waveformBars,
                                 positionMs = snapshot.positionMs,
-                                durationMs = snapshot.durationMs,
+                                durationMs = effectiveDurationMs,
                                 activeAMs = practiceState.activeAMs,
                                 activeBMs = practiceState.activeBMs,
                                 loopEnabled = practiceState.loopEnabled,
@@ -614,7 +617,30 @@ fun NowPlayingSheet(
                                 onDragLoopPointsWithHandle = { a, b, commit, handle ->
                                     loopEngine.setLoopPointsFromDrag(a, b, commit, handle)
                                 },
+                                sections = arrangementSections,
+                                practiceLoopMode = practiceState.practiceLoopMode,
                             )
+
+                            // Horizontal Timed Section Chips (shown when > 1 section)
+                            if (arrangementSections.size > 1) {
+                                PracticeSectionsRow(
+                                    sections = arrangementSections,
+                                    activeSectionId = guitarUiState.activeArrangementSectionId,
+                                    durationMs = effectiveDurationMs,
+                                    controller = viewModel.guitarRigController,
+                                    onJumpSection = { sec ->
+                                        viewModel.guitarRigController.jumpToArrangementSection(sec)
+                                        playerController.syncPracticeLoop(
+                                            sections = arrangementSections,
+                                            positionMs = sec.startMs,
+                                            durationMs = effectiveDurationMs,
+                                        )
+                                    },
+                                    onImportInterchangeUri = { uri ->
+                                        viewModel.importToneInterchangeUri(uri, forceCurrentTrack = false)
+                                    },
+                                )
+                            }
 
                             // Optional Saved Section Bookmarks Strip (`[Intro] [Verse] [Solo 1]`)
                             val hasValidLoop = practiceState.activeAMs != null && practiceState.activeBMs != null
@@ -665,6 +691,13 @@ fun NowPlayingSheet(
                                 onAnalyzeTrackStems = viewModel::analyzeCurrentTrackStems,
                                 onCancelStemOperation = viewModel::cancelStemOperation,
                                 beatGridControls = beatGridControls,
+                                durationMs = effectiveDurationMs,
+                                guitarRigController = viewModel.guitarRigController,
+                                onOpenAmpStudio = { viewModel.openAmpStudioFromPractice() },
+                                onImportInterchangeUri = { uri, forceCurrent ->
+                                    viewModel.importToneInterchangeUri(uri, forceCurrentTrack = forceCurrent)
+                                },
+                                onEmitMessage = { msg -> viewModel.emitMessage(msg) },
                                 onToggleKeepScreenOn = {
                                     viewModel.setKeepScreenOnInPractice(!settings.keepScreenOnInPractice)
                                 },

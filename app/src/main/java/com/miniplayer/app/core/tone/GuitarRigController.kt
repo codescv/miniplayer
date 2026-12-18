@@ -1,0 +1,2257 @@
+package com.miniplayer.app.core.tone
+
+import android.content.Context
+import android.media.AudioDeviceInfo
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.miniplayer.app.core.diag.AppDiagLog
+import com.miniplayer.app.core.model.MediaItem
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.URI
+import java.util.Locale
+import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Complete UI-observable state for Amp Studio, Sheets, Practice Mode Tone strip, and TONE3000. */
+data class GuitarRigUiState(
+    val presets: List<TonePreset> = TonePackCatalog.builtInPresets,
+    val customAssets: List<ToneAssetDescriptor> = emptyList(),
+    val editingPreset: TonePreset = TonePackCatalog.builtInPresets.first(),
+    val ioSettings: ToneIOSettings = ToneIOSettings(),
+    val hasUnsavedChanges: Boolean = false,
+    val liveMonitorEnabled: Boolean = false,
+    val tunerVisible: Boolean = false,
+    val tunerMute: Boolean = false,
+    val auditionMode: ToneAuditionMode = ToneAuditionMode.LIVE_INPUT,
+    val isRecordingDI: Boolean = false,
+    val routeSummary: AudioRouteSummary = AudioRouteSummary.DISCONNECTED,
+    val feedbackSafetyBlocked: Boolean = false,
+    val activeAmpInfo: NativeNamModelInfo? = null,
+    val activePedalInfo: NativeNamModelInfo? = null,
+    val isLoadingAssets: Boolean = false,
+    val boundTrackPresetId: String? = null,
+    val currentTrackBpm: Double? = null,
+    val currentTrackArrangement: SongToneArrangement? = null,
+    val activeArrangementSectionId: String? = null,
+    val pendingWebSelectedToneId: String? = null,
+    val pendingPermissionAction: PendingMicAction? = null,
+    val tone3000PublishableKey: String = "",
+    val tone3000SignedIn: Boolean = false,
+    val tone3000Loading: Boolean = false,
+    val tone3000Results: List<Tone3000ToneSummary> = emptyList(),
+    val tone3000Error: String? = null,
+) {
+    val builtInPresets: List<TonePreset>
+        get() = presets.filter { it.isBuiltIn }
+
+    val customPresets: List<TonePreset>
+        get() = presets.filter { !it.isBuiltIn }
+
+    val isEditingBuiltInPreset: Boolean
+        get() = editingPreset.isBuiltIn
+
+    val activeArrangementSection: SongToneSection?
+        get() {
+            val arr = currentTrackArrangement ?: return null
+            val sid = activeArrangementSectionId ?: return null
+            return arr.sections.firstOrNull { it.id == sid }
+        }
+
+    val isActivePresetBoundToCurrentTrack: Boolean
+        get() {
+            val bound = boundTrackPresetId ?: return false
+            val resolved = TonePackCatalog.migratedLegacyPresetId(bound) ?: TonePackCatalog.canonicalUuid(bound)
+            return TonePackCatalog.canonicalUuid(resolved) == TonePackCatalog.canonicalUuid(editingPreset.id)
+        }
+
+    val isRigAudioActive: Boolean
+        get() = liveMonitorEnabled || auditionMode != ToneAuditionMode.LIVE_INPUT
+}
+
+/**
+ * Process-scoped orchestrator for MiniPlayer Android's NAM Guitar Amp Studio.
+ *
+ * Parity with iOS v1.4.3 `GuitarRigController`:
+ * - Wait-free packed parameter push to C++20 `AmpSignalChain`
+ * - Background `Dispatchers.IO` asset loading with monotonic `loadGeneration` & 20 ms crossfade
+ * - Full Rig vs Amp Head Cabinet IR auto-toggle rule (P3)
+ * - Direct AAudio full-duplex live monitoring + offline output-only DI audition
+ * - Debounced 350 ms USB hot-plug / disconnect recovery state machine
+ * - Android 14/15 `GuitarAudioService` microphone FGS lifecycle (Amendment A1)
+ * - Isolated 30 Hz `GuitarTelemetryState` flow + off-main 15 Hz YIN tuner polling + RT perf telemetry
+ * - Practice Mode per-track preset binding, BPM delay sync, and Song Tone Arrangement auto-switching
+ * - TONE3000 OAuth PKCE (process-death safe) + v1 catalog + batch pack download
+ * - `.playtone` / `.playarr` v1.1 interchange import/export
+ */
+class GuitarRigController(
+    private val context: Context?,
+    val store: TonePresetStore,
+    val tone3000: Tone3000Client,
+    val ampEngine: AmpEnginePort,
+    private val routeMonitor: AudioRouteMonitorPort,
+    private val scope: CoroutineScope,
+    private val assetByteLoader: (String) -> ByteArray?,
+    private val fgsController: GuitarFgsPort,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val audioControlDispatcher: CoroutineDispatcher =
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "miniplayer-amp-audio-ctrl").apply { isDaemon = true }
+        }.asCoroutineDispatcher(),
+    private val routeDebounceMs: Long = 350L,
+    private val meterPollIntervalMs: Long = 33L,
+) {
+    private val _uiState: MutableStateFlow<GuitarRigUiState>
+    val uiState: StateFlow<GuitarRigUiState>
+
+    private val _telemetry = MutableStateFlow(GuitarTelemetryState())
+    val telemetry: StateFlow<GuitarTelemetryState> = _telemetry.asStateFlow()
+
+    private val _notices = MutableSharedFlow<ToneNotice>(extraBufferCapacity = 16)
+    val notices: SharedFlow<ToneNotice> = _notices.asSharedFlow()
+
+    private val _openOAuthUrlEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val openOAuthUrlEvents: SharedFlow<String> = _openOAuthUrlEvents.asSharedFlow()
+
+    @Volatile
+    var isMeterUIVisible: Boolean = false
+
+    @Volatile
+    private var isAppInForeground: Boolean = true
+
+    private var playbackPort: GuitarPlaybackPort? = null
+    private var playbackJobs: MutableList<Job> = mutableListOf()
+
+    private var preferredUsbOutputDevice: AudioDeviceInfo? = null
+    private var activeStreamLiveInput: Boolean? = null
+    private var activeStreamInputDeviceId: Int = 0
+    private var activeStreamOutputDeviceId: Int = 0
+    private var routeDebounceJob: Job? = null
+    private var meterLoopJob: Job? = null
+    private var tunerInFlight: Boolean = false
+
+    private var lastLoadedAmpId: String? = null
+    private var lastLoadedPedalId: String? = null
+    private var lastLoadedIrId: String? = null
+    private var lastRecalledTrackId: String? = null
+    private var loadGeneration: Long = 0L
+    private var lastEngineSampleRate: Double = 48_000.0
+    private var manualOverrideSectionKey: String? = null
+    private var activeSectionLevelOffsetDb: Float = 0f
+    private var activeSectionPan: Float = 0f
+
+    private var gcTick = 0
+    private var perfTick = 0
+    private var perfReportTick = 0
+    private var tunerTick = 0
+    private var lastMeterTickMs = 0L
+    private var lastSpikeLogMs = 0L
+    private var lastHitchLogMs = 0L
+
+    init {
+        val loadedPresets = store.presets
+        val initial = store.selectedPresetId?.let { id ->
+            val norm = TonePackCatalog.canonicalUuid(id)
+            loadedPresets.firstOrNull { TonePackCatalog.canonicalUuid(it.id) == norm }
+        } ?: loadedPresets.firstOrNull() ?: TonePackCatalog.builtInPresets.first()
+
+        _uiState = MutableStateFlow(
+            GuitarRigUiState(
+                presets = loadedPresets,
+                customAssets = store.customAssets,
+                editingPreset = initial,
+                ioSettings = store.ioSettings,
+                pendingWebSelectedToneId = tone3000.pendingWebSelectedToneId,
+                tone3000PublishableKey = tone3000.publishableKey,
+                tone3000SignedIn = tone3000.isSignedIn,
+            ),
+        )
+        uiState = _uiState.asStateFlow()
+
+        routeMonitor.startMonitoring {
+            scope.launch { onSystemAudioRouteChanged() }
+        }
+
+        refreshAudioRoute(autoRecognizeInterface = true)
+        preloadBuiltInAuditionSamples()
+        loadAssetsForEditingPreset(force = true)
+        pushDSPParams()
+    }
+
+    // MARK: - Lifecycle & Playback Port Binding (Amendment A4)
+
+    fun setAppInForeground(inForeground: Boolean) {
+        if (isAppInForeground == inForeground) return
+        isAppInForeground = inForeground
+        AppDiagLog.log(AppDiagLog.TAG_GUITAR, "appForeground=$inForeground")
+        val s = _uiState.value
+        val needsLiveInput = s.liveMonitorEnabled || s.isRecordingDI || s.tunerVisible
+        if (!inForeground) {
+            // Offline DI audition has no FGS; suspend its output stream cleanly in background.
+            if (!needsLiveInput && s.auditionMode != ToneAuditionMode.LIVE_INPUT) {
+                stopMeterLoop()
+                scope.launch(audioControlDispatcher) {
+                    ampEngine.stopAudioStream()
+                    activeStreamLiveInput = null
+                }
+            }
+        } else {
+            refreshAudioRoute(autoRecognizeInterface = false)
+            if (!needsLiveInput && s.auditionMode != ToneAuditionMode.LIVE_INPUT) {
+                scope.launch { engageOfflineAuditionStream() }
+            }
+        }
+    }
+
+    fun bindPlaybackPort(port: GuitarPlaybackPort) {
+        if (playbackPort === port) return
+        unbindPlaybackPort()
+        playbackPort = port
+
+        port.setBackingVolume(_uiState.value.ioSettings.backingMixLevel)
+        port.setPreferredAudioDevice(preferredUsbOutputDevice)
+        port.registerSectionsProvider { trackId ->
+            val current = _uiState.value.currentTrackArrangement
+            if (current != null && current.trackId == trackId) {
+                current.sections
+            } else {
+                store.arrangement(trackId)?.sections.orEmpty()
+            }
+        }
+
+        playbackJobs += scope.launch {
+            port.playbackSnapshot
+                .map { it.currentItem?.itemId }
+                .distinctUntilChanged()
+                .collect { syncWithCurrentTrack() }
+        }
+        playbackJobs += scope.launch {
+            port.practiceState
+                .map { it.tonePresetId }
+                .distinctUntilChanged()
+                .collect { boundId ->
+                    _uiState.update { it.copy(boundTrackPresetId = boundId) }
+                    handleBoundTonePresetChange(boundId)
+                }
+        }
+        playbackJobs += scope.launch {
+            port.practiceState
+                .map { state -> if (state.itemId > 0L) state.exactBpm else null }
+                .distinctUntilChanged()
+                .collect { bpm ->
+                    val effectiveBpm = if (port.playbackSnapshot.value.currentItem != null) bpm else null
+                    if (_uiState.value.currentTrackBpm != effectiveBpm) {
+                        _uiState.update { it.copy(currentTrackBpm = effectiveBpm) }
+                        pushDSPParams()
+                    }
+                }
+        }
+        playbackJobs += scope.launch {
+            port.playbackSnapshot
+                .map { it.positionMs }
+                .distinctUntilChanged()
+                .collect { posMs ->
+                    evaluateArrangement(posMs)
+                }
+        }
+
+        val initialPractice = port.practiceState.value
+        val hasTrack = port.playbackSnapshot.value.currentItem != null
+        _uiState.update {
+            it.copy(
+                boundTrackPresetId = initialPractice.tonePresetId,
+                currentTrackBpm = if (hasTrack && initialPractice.itemId > 0L) initialPractice.exactBpm else null,
+            )
+        }
+        syncWithCurrentTrack()
+    }
+
+    fun unbindPlaybackPort(port: GuitarPlaybackPort? = null) {
+        if (port != null && playbackPort !== port) return
+        val existing = playbackPort ?: return
+        existing.registerSectionsProvider(null)
+        playbackJobs.forEach { it.cancel() }
+        playbackJobs.clear()
+        playbackPort = null
+    }
+
+    internal fun onMicForegroundServiceFailed() {
+        scope.launch {
+            val s = _uiState.value
+            if (s.liveMonitorEnabled || s.isRecordingDI || s.tunerVisible) {
+                _uiState.update {
+                    it.copy(
+                        liveMonitorEnabled = false,
+                        isRecordingDI = false,
+                        tunerVisible = false,
+                    )
+                }
+                pushDSPParams()
+                updateAudioStreamState()
+                emitNotice(ToneNotice.MicFgsStartBlocked)
+            }
+        }
+    }
+
+    // MARK: - Asset Catalog Helpers
+
+    val allAssets: List<ToneAssetDescriptor>
+        get() = store.allAssets
+
+    val ampAssets: List<ToneAssetDescriptor>
+        get() = allAssets.filter { it.kind == ToneAssetKind.AMP || it.kind == ToneAssetKind.FULL_RIG }
+
+    val pedalAssets: List<ToneAssetDescriptor>
+        get() = allAssets.filter { it.kind == ToneAssetKind.PEDAL }
+
+    val irAssets: List<ToneAssetDescriptor>
+        get() = allAssets.filter { it.kind == ToneAssetKind.IR }
+
+    fun asset(id: String?): ToneAssetDescriptor? = id?.let { store.asset(it) }
+
+    fun assetImageFile(asset: ToneAssetDescriptor?): File? = asset?.let { store.imageFile(it) }
+
+    fun familyStages(asset: ToneAssetDescriptor?, slot: ToneAssetKind): List<ToneAssetDescriptor> {
+        if (asset == null) return emptyList()
+        val targetFamily = asset.effectiveFamilyId
+        val pool = when (slot) {
+            ToneAssetKind.AMP, ToneAssetKind.FULL_RIG -> ampAssets
+            ToneAssetKind.PEDAL -> pedalAssets
+            ToneAssetKind.IR -> irAssets
+        }
+        return pool
+            .filter { it.effectiveFamilyId == targetFamily }
+            .sortedWith(
+                compareBy<ToneAssetDescriptor> { it.stageOrder }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name },
+            )
+    }
+
+    /**
+     * Switches to another capture stage within an Amp, Full Rig, Pedal, or Cab IR slot.
+     *
+     * **Enforces P3 Full Rig vs Amp Head Cabinet IR Rule**:
+     * - Switching to `FULL_RIG` sets `cabEnabled = false` (cab is baked in).
+     * - Switching from `FULL_RIG` to `AMP` sets `cabEnabled = true` and defaults null `cabIrAssetId`
+     *   to `"builtin.ir.fender_twin_c12n"`.
+     */
+    fun selectStage(stage: ToneAssetDescriptor, slot: ToneAssetKind) {
+        val currentAmpId = _uiState.value.editingPreset.ampNamAssetId
+        val wasFullRig = asset(currentAmpId)?.kind == ToneAssetKind.FULL_RIG
+        val effectiveSlot = if ((slot == ToneAssetKind.AMP || slot == ToneAssetKind.FULL_RIG) && stage.kind == ToneAssetKind.FULL_RIG) {
+            ToneAssetKind.FULL_RIG
+        } else if (slot == ToneAssetKind.FULL_RIG && stage.kind == ToneAssetKind.AMP) {
+            ToneAssetKind.AMP
+        } else {
+            slot
+        }
+        mutatePreset { p ->
+            when (effectiveSlot) {
+                ToneAssetKind.IR -> p.copy(cabIrAssetId = stage.id, cabEnabled = true)
+                ToneAssetKind.PEDAL -> p.copy(
+                    pedalNamAssetId = stage.id,
+                    driveMode = ToneDriveMode.PEDAL_NAM,
+                    driveEnabled = true,
+                )
+                ToneAssetKind.FULL_RIG -> p.copy(
+                    ampNamAssetId = stage.id,
+                    ampEnabled = true,
+                    cabEnabled = false,
+                )
+                ToneAssetKind.AMP -> p.copy(
+                    ampNamAssetId = stage.id,
+                    ampEnabled = true,
+                    cabEnabled = if (wasFullRig) true else p.cabEnabled,
+                    cabIrAssetId = if (wasFullRig && p.cabIrAssetId == null) {
+                        TonePackCatalog.DEFAULT_CAB_IR_ASSET_ID
+                    } else {
+                        p.cabIrAssetId
+                    },
+                )
+            }
+        }
+    }
+
+    fun applyImportedAsset(asset: ToneAssetDescriptor, preferredSlot: ToneAssetKind? = null) {
+        val slot = preferredSlot ?: asset.kind
+        val wasFullRig = asset(_uiState.value.editingPreset.ampNamAssetId)?.kind == ToneAssetKind.FULL_RIG
+        mutatePreset { p ->
+            when (slot) {
+                ToneAssetKind.IR -> p.copy(cabIrAssetId = asset.id, cabEnabled = true)
+                ToneAssetKind.PEDAL -> p.copy(
+                    pedalNamAssetId = asset.id,
+                    driveMode = ToneDriveMode.PEDAL_NAM,
+                    driveEnabled = true,
+                )
+                ToneAssetKind.FULL_RIG -> p.copy(
+                    ampNamAssetId = asset.id,
+                    ampEnabled = true,
+                    cabEnabled = false,
+                )
+                ToneAssetKind.AMP -> p.copy(
+                    ampNamAssetId = asset.id,
+                    ampEnabled = true,
+                    cabEnabled = if (wasFullRig) true else p.cabEnabled,
+                    cabIrAssetId = if (wasFullRig && p.cabIrAssetId == null) {
+                        TonePackCatalog.DEFAULT_CAB_IR_ASSET_ID
+                    } else {
+                        p.cabIrAssetId
+                    },
+                )
+            }
+        }
+    }
+
+    // MARK: - Preset Selection & Editing
+
+    fun selectPreset(id: String, fromAutoSwitch: Boolean = false) {
+        val norm = TonePackCatalog.canonicalUuid(id)
+        val found = _uiState.value.presets.firstOrNull { TonePackCatalog.canonicalUuid(it.id) == norm } ?: return
+        if (!fromAutoSwitch) {
+            val arr = _uiState.value.currentTrackArrangement
+            if (arr != null && arr.autoSwitchEnabled) {
+                manualOverrideSectionKey = _uiState.value.activeArrangementSectionId ?: "__default__"
+            }
+            activeSectionLevelOffsetDb = 0f
+            activeSectionPan = 0f
+            store.selectPreset(found.id)
+        }
+        _uiState.update { it.copy(editingPreset = found, hasUnsavedChanges = false) }
+        AppDiagLog.log(
+            AppDiagLog.TAG_GUITAR,
+            "selectPreset name=\"${found.name}\" auto=$fromAutoSwitch drive=${found.driveMode.wireName}(${found.driveEnabled}) amp=${found.ampNamAssetId ?: "none"} pedal=${found.pedalNamAssetId ?: "none"} ir=${found.cabIrAssetId ?: "none"}",
+        )
+        if (!fromAutoSwitch || _uiState.value.isRigAudioActive) {
+            loadAssetsForEditingPreset(force = false)
+        }
+        pushDSPParams()
+    }
+
+    fun stepPreset(delta: Int) {
+        val list = _uiState.value.presets
+        if (list.isEmpty()) return
+        val curId = TonePackCatalog.canonicalUuid(_uiState.value.editingPreset.id)
+        val idx = list.indexOfFirst { TonePackCatalog.canonicalUuid(it.id) == curId }.coerceAtLeast(0)
+        val next = ((idx + delta) % list.size + list.size) % list.size
+        selectPreset(list[next].id)
+    }
+
+    fun mutatePreset(transform: (TonePreset) -> TonePreset) {
+        val nextPreset = transform(_uiState.value.editingPreset)
+        val dirty = computeDirtyFlag(nextPreset)
+        _uiState.update { it.copy(editingPreset = nextPreset, hasUnsavedChanges = dirty) }
+        loadAssetsForEditingPreset(force = false)
+        pushDSPParams()
+    }
+
+    fun saveCurrentPreset(): Boolean {
+        val cur = _uiState.value.editingPreset
+        if (cur.isBuiltIn || !store.savePreset(cur)) return false
+        _uiState.update {
+            it.copy(
+                presets = store.presets,
+                hasUnsavedChanges = false,
+            )
+        }
+        emitNotice(ToneNotice.PresetSaved(cur.name))
+        return true
+    }
+
+    fun saveAsNewPreset(name: String): TonePreset = duplicatePreset(_uiState.value.editingPreset, name)
+
+    fun duplicatePreset(preset: TonePreset, newName: String): TonePreset {
+        val created = store.duplicatePreset(preset, newName)
+        _uiState.update {
+            it.copy(
+                presets = store.presets,
+                editingPreset = created,
+                hasUnsavedChanges = false,
+            )
+        }
+        loadAssetsForEditingPreset(force = false)
+        pushDSPParams()
+        emitNotice(ToneNotice.PresetSaved(created.name))
+        return created
+    }
+
+    fun renamePreset(id: String, name: String): Boolean {
+        if (!store.renamePreset(id, name)) return false
+        val refreshedList = store.presets
+        val norm = TonePackCatalog.canonicalUuid(id)
+        _uiState.update { s ->
+            if (TonePackCatalog.canonicalUuid(s.editingPreset.id) == norm) {
+                val fresh = refreshedList.firstOrNull { TonePackCatalog.canonicalUuid(it.id) == norm }
+                val updatedEditing = if (fresh != null) s.editingPreset.copy(name = fresh.name) else s.editingPreset
+                s.copy(
+                    presets = refreshedList,
+                    editingPreset = updatedEditing,
+                    hasUnsavedChanges = computeDirtyFlag(updatedEditing),
+                )
+            } else {
+                s.copy(presets = refreshedList)
+            }
+        }
+        return true
+    }
+
+    fun renameCurrentPreset(name: String): Boolean = renamePreset(_uiState.value.editingPreset.id, name)
+
+    fun revertUnsavedChanges(): Boolean {
+        val curId = _uiState.value.editingPreset.id
+        val saved = store.preset(curId) ?: TonePackCatalog.builtInPreset(curId) ?: return false
+        _uiState.update { it.copy(editingPreset = saved, hasUnsavedChanges = false) }
+        loadAssetsForEditingPreset(force = false)
+        pushDSPParams()
+        emitNotice(ToneNotice.PresetReverted(saved.name))
+        return true
+    }
+
+    fun resetBuiltInCurrentPreset() {
+        val factory = store.resetBuiltInPreset(_uiState.value.editingPreset.id) ?: return
+        _uiState.update {
+            it.copy(
+                presets = store.presets,
+                editingPreset = factory,
+                hasUnsavedChanges = false,
+            )
+        }
+        loadAssetsForEditingPreset(force = false)
+        pushDSPParams()
+    }
+
+    fun deletePreset(id: String): Boolean {
+        if (!store.deletePreset(id)) return false
+        val refreshed = store.presets
+        val norm = TonePackCatalog.canonicalUuid(id)
+        val wasEditing = TonePackCatalog.canonicalUuid(_uiState.value.editingPreset.id) == norm
+        if (wasEditing) {
+            val next = store.selectedPresetId?.let { sid ->
+                val sn = TonePackCatalog.canonicalUuid(sid)
+                refreshed.firstOrNull { TonePackCatalog.canonicalUuid(it.id) == sn }
+            } ?: refreshed.firstOrNull()
+            if (next != null) {
+                _uiState.update {
+                    it.copy(presets = refreshed, editingPreset = next, hasUnsavedChanges = false)
+                }
+                loadAssetsForEditingPreset(force = false)
+                pushDSPParams()
+            } else {
+                _uiState.update { it.copy(presets = refreshed) }
+            }
+        } else {
+            _uiState.update { it.copy(presets = refreshed) }
+        }
+        return true
+    }
+
+    fun deleteCurrentPreset(): Boolean = deletePreset(_uiState.value.editingPreset.id)
+
+    fun toggleBindPresetToCurrentTrack() {
+        val port = playbackPort ?: return
+        if (port.playbackSnapshot.value.currentItem == null) return
+        val s = _uiState.value
+        if (s.isActivePresetBoundToCurrentTrack) {
+            port.setTonePresetId(null)
+        } else {
+            port.setTonePresetId(s.editingPreset.id)
+        }
+    }
+
+    private fun computeDirtyFlag(editing: TonePreset): Boolean {
+        val saved = store.preset(editing.id) ?: return true
+        return editing.copy(updatedAtEpochMs = 0L) != saved.copy(updatedAtEpochMs = 0L)
+    }
+
+    private fun syncWithCurrentTrack() {
+        val port = playbackPort
+        val item = port?.playbackSnapshot?.value?.currentItem
+        val trackId = item?.itemId?.toString()
+        val bpm = if (item != null && port.practiceState.value.itemId > 0L) {
+            port.practiceState.value.exactBpm
+        } else {
+            null
+        }
+        if (trackId != lastRecalledTrackId) {
+            lastRecalledTrackId = trackId
+            manualOverrideSectionKey = null
+            activeSectionLevelOffsetDb = 0f
+            activeSectionPan = 0f
+            val arr = trackId?.let { store.arrangement(it) }
+            _uiState.update {
+                it.copy(
+                    currentTrackBpm = bpm,
+                    currentTrackArrangement = arr,
+                    activeArrangementSectionId = null,
+                )
+            }
+            val posMs = port?.playbackSnapshot?.value?.positionMs ?: 0L
+            val durMs = max(port?.playbackSnapshot?.value?.durationMs ?: 0L, item?.durationMs ?: 0L)
+            if (arr != null && arr.sections.isNotEmpty()) {
+                evaluateArrangement(posMs)
+            } else {
+                handleBoundTonePresetChange(port?.practiceState?.value?.tonePresetId)
+            }
+            port?.syncPracticeLoop(arr?.sections.orEmpty(), posMs, durMs)
+        } else if (_uiState.value.currentTrackBpm != bpm) {
+            _uiState.update { it.copy(currentTrackBpm = bpm) }
+        }
+        pushDSPParams()
+    }
+
+    private fun handleBoundTonePresetChange(boundId: String?) {
+        val arr = _uiState.value.currentTrackArrangement
+        if (arr != null && arr.autoSwitchEnabled && arr.sections.isNotEmpty()) return
+        val raw = boundId.nonBlankOrNull() ?: return
+        val resolved = TonePackCatalog.migratedLegacyPresetId(raw) ?: TonePackCatalog.canonicalUuid(raw)
+        if (TonePackCatalog.canonicalUuid(_uiState.value.editingPreset.id) == TonePackCatalog.canonicalUuid(resolved)) {
+            return
+        }
+        if (_uiState.value.presets.any { TonePackCatalog.canonicalUuid(it.id) == TonePackCatalog.canonicalUuid(resolved) }) {
+            selectPreset(resolved, fromAutoSwitch = true)
+        }
+    }
+
+    // MARK: - Song Tone Arrangement
+
+    private fun evaluateArrangement(positionMs: Long) {
+        val s = _uiState.value
+        val arr = s.currentTrackArrangement
+        if (arr == null || arr.sections.isEmpty()) {
+            if (s.activeArrangementSectionId != null || activeSectionLevelOffsetDb != 0f || activeSectionPan != 0f) {
+                activeSectionLevelOffsetDb = 0f
+                activeSectionPan = 0f
+                _uiState.update { it.copy(activeArrangementSectionId = null) }
+                pushDSPParams()
+            }
+            return
+        }
+        val snap = playbackPort?.playbackSnapshot?.value
+        val dur = max(snap?.durationMs ?: 0L, snap?.currentItem?.durationMs ?: 0L)
+        val displaySec = arr.sectionForLooping(positionMs, dur)
+        if (!arr.autoSwitchEnabled) {
+            val displayKey = displaySec?.id
+            if (s.activeArrangementSectionId != displayKey) {
+                _uiState.update { it.copy(activeArrangementSectionId = displayKey) }
+            }
+            if (activeSectionLevelOffsetDb != 0f || activeSectionPan != 0f) {
+                activeSectionLevelOffsetDb = 0f
+                activeSectionPan = 0f
+                pushDSPParams()
+            }
+            return
+        }
+        val sec = arr.activeSection(positionMs) ?: displaySec
+        val key = sec?.id ?: "__default__"
+        if (key == s.activeArrangementSectionId) return
+
+        _uiState.update { it.copy(activeArrangementSectionId = key) }
+        if (manualOverrideSectionKey != key) {
+            manualOverrideSectionKey = null
+        }
+        activeSectionLevelOffsetDb = sec?.levelOffsetDb ?: 0f
+        activeSectionPan = sec?.pan ?: 0f
+        AppDiagLog.log(
+            AppDiagLog.TAG_GUITAR,
+            "arrangementSection label=\"${sec?.label ?: "default"}\" posMs=$positionMs muteTail=${sec?.muteTail ?: false}",
+        )
+        if (sec?.muteTail == true) {
+            ampEngine.clearSpaceTails()
+        }
+        if (manualOverrideSectionKey != null) {
+            pushDSPParams()
+            return
+        }
+        val target = arr.resolvePreset(sec, s.presets)
+        if (target != null && TonePackCatalog.canonicalUuid(target.id) != TonePackCatalog.canonicalUuid(s.editingPreset.id)) {
+            selectPreset(target.id, fromAutoSwitch = true)
+        } else {
+            pushDSPParams()
+        }
+    }
+
+    fun canSplitSectionAt(positionMs: Long, durationMs: Long): Boolean =
+        SongToneArrangement.canSplit(
+            sections = _uiState.value.currentTrackArrangement?.sections.orEmpty(),
+            positionMs = positionMs,
+            durationMs = durationMs,
+        )
+
+    fun splitArrangementSectionAtPlayhead(
+        overridePositionMs: Long? = null,
+        overrideDurationMs: Long? = null,
+    ): SongToneSection? {
+        val port = playbackPort ?: return null
+        val snap = port.playbackSnapshot.value
+        val track = snap.currentItem ?: return null
+        val durationMs = overrideDurationMs ?: max(snap.durationMs, track.durationMs)
+        val positionMs = overridePositionMs ?: snap.positionMs
+        val s = _uiState.value
+        val existingArr = s.currentTrackArrangement ?: SongToneArrangement(
+            trackId = track.itemId.toString(),
+            trackTitle = track.title,
+            trackArtist = track.artist,
+            bpm = s.currentTrackBpm,
+            defaultPresetId = s.editingPreset.id,
+            defaultPresetName = s.editingPreset.name,
+            autoSwitchEnabled = true,
+            sections = emptyList(),
+        )
+        val defaultPreset = existingArr.resolvePreset(null, s.presets)
+            ?: s.boundTrackPresetId?.let { bid ->
+                val resolved = TonePackCatalog.migratedLegacyPresetId(bid) ?: TonePackCatalog.canonicalUuid(bid)
+                s.presets.firstOrNull { TonePackCatalog.canonicalUuid(it.id) == TonePackCatalog.canonicalUuid(resolved) }
+            }
+            ?: s.editingPreset
+
+        val (updatedArr, created) = existingArr.splitSection(
+            positionMs = positionMs,
+            durationMs = durationMs,
+            defaultPreset = defaultPreset,
+            newSectionPreset = s.editingPreset,
+        ) ?: return null
+
+        store.saveArrangement(updatedArr)
+        manualOverrideSectionKey = null
+        _uiState.update {
+            it.copy(currentTrackArrangement = updatedArr, activeArrangementSectionId = null)
+        }
+        evaluateArrangement(positionMs)
+        port.syncPracticeLoop(updatedArr.sections, positionMs, durationMs)
+        return created
+    }
+
+    fun renameArrangementSection(id: String, label: String) {
+        val trimmed = label.nonBlankOrNull() ?: return
+        val arr = _uiState.value.currentTrackArrangement ?: return
+        if (arr.sections.none { it.id == id }) return
+        val updated = arr.copy(
+            sections = arr.sections.map { if (it.id == id) it.copy(label = trimmed) else it },
+        )
+        store.saveArrangement(updated)
+        _uiState.update { it.copy(currentTrackArrangement = updated) }
+    }
+
+    fun updateArrangementSectionPreset(id: String, preset: TonePreset) {
+        val arr = _uiState.value.currentTrackArrangement ?: return
+        if (arr.sections.none { it.id == id }) return
+        val updated = arr.copy(
+            sections = arr.sections.map {
+                if (it.id == id) it.copy(presetId = preset.id, presetName = preset.name) else it
+            },
+        )
+        store.saveArrangement(updated)
+        _uiState.update { it.copy(currentTrackArrangement = updated) }
+        if (_uiState.value.activeArrangementSectionId == id && updated.autoSwitchEnabled) {
+            manualOverrideSectionKey = null
+            selectPreset(preset.id, fromAutoSwitch = true)
+        }
+    }
+
+    fun toggleArrangementAutoSwitch() {
+        val port = playbackPort ?: return
+        val snap = port.playbackSnapshot.value
+        val track = snap.currentItem ?: return
+        val s = _uiState.value
+        val base = s.currentTrackArrangement ?: SongToneArrangement(
+            trackId = track.itemId.toString(),
+            trackTitle = track.title,
+            trackArtist = track.artist,
+            bpm = s.currentTrackBpm,
+            defaultPresetId = s.editingPreset.id,
+            defaultPresetName = s.editingPreset.name,
+            autoSwitchEnabled = false,
+            sections = emptyList(),
+        )
+        val updated = base.copy(autoSwitchEnabled = !base.autoSwitchEnabled)
+        store.saveArrangement(updated)
+        manualOverrideSectionKey = null
+        _uiState.update {
+            it.copy(currentTrackArrangement = updated, activeArrangementSectionId = null)
+        }
+        evaluateArrangement(snap.positionMs)
+    }
+
+    fun deleteArrangementSection(id: String) {
+        val arr = _uiState.value.currentTrackArrangement ?: return
+        val updated = arr.removeSectionAndMerge(id) ?: return
+        val snap = playbackPort?.playbackSnapshot?.value
+        val posMs = snap?.positionMs ?: 0L
+        val durMs = max(snap?.durationMs ?: 0L, snap?.currentItem?.durationMs ?: 0L)
+        if (updated.sections.isEmpty()) {
+            store.deleteArrangement(arr.trackId)
+            activeSectionLevelOffsetDb = 0f
+            activeSectionPan = 0f
+            _uiState.update {
+                it.copy(currentTrackArrangement = null, activeArrangementSectionId = null)
+            }
+            pushDSPParams()
+            playbackPort?.syncPracticeLoop(emptyList(), posMs, durMs)
+        } else {
+            store.saveArrangement(updated)
+            _uiState.update {
+                it.copy(currentTrackArrangement = updated, activeArrangementSectionId = null)
+            }
+            evaluateArrangement(posMs)
+            playbackPort?.syncPracticeLoop(updated.sections, posMs, durMs)
+        }
+    }
+
+    fun jumpToArrangementSection(section: SongToneSection) {
+        playbackPort?.seekTo(section.startMs)
+        manualOverrideSectionKey = null
+        _uiState.update { it.copy(activeArrangementSectionId = null) }
+        evaluateArrangement(section.startMs)
+    }
+
+    // MARK: - Store Reload & .playtone / .playarr Import-Export (P2)
+
+    fun reloadFromStore(selectPresetId: String? = null) {
+        val refreshedPresets = store.presets
+        val refreshedAssets = store.customAssets
+        val cur = _uiState.value
+        val selectedHit = selectPresetId?.let { sid ->
+            val norm = TonePackCatalog.canonicalUuid(sid)
+            refreshedPresets.firstOrNull { TonePackCatalog.canonicalUuid(it.id) == norm }
+        }
+        if (selectedHit != null) {
+            store.selectPreset(selectedHit.id)
+            _uiState.update {
+                it.copy(
+                    presets = refreshedPresets,
+                    customAssets = refreshedAssets,
+                    editingPreset = selectedHit,
+                    hasUnsavedChanges = false,
+                )
+            }
+            loadAssetsForEditingPreset(force = false)
+            pushDSPParams()
+        } else if (!cur.hasUnsavedChanges) {
+            val curNorm = TonePackCatalog.canonicalUuid(cur.editingPreset.id)
+            val refreshedEditing = refreshedPresets.firstOrNull { TonePackCatalog.canonicalUuid(it.id) == curNorm }
+                ?: cur.editingPreset
+            _uiState.update {
+                it.copy(
+                    presets = refreshedPresets,
+                    customAssets = refreshedAssets,
+                    editingPreset = refreshedEditing,
+                )
+            }
+            loadAssetsForEditingPreset(force = false)
+            pushDSPParams()
+        } else {
+            _uiState.update {
+                it.copy(
+                    presets = refreshedPresets,
+                    customAssets = refreshedAssets,
+                    hasUnsavedChanges = computeDirtyFlag(it.editingPreset),
+                )
+            }
+        }
+    }
+
+    fun reloadArrangementsFromStore() {
+        val port = playbackPort ?: return
+        val snap = port.playbackSnapshot.value
+        val track = snap.currentItem ?: return
+        val arr = store.arrangement(track.itemId.toString())
+        manualOverrideSectionKey = null
+        _uiState.update {
+            it.copy(currentTrackArrangement = arr, activeArrangementSectionId = null)
+        }
+        evaluateArrangement(snap.positionMs)
+        val durMs = max(snap.durationMs, track.durationMs)
+        port.syncPracticeLoop(arr?.sections.orEmpty(), snap.positionMs, durMs)
+    }
+
+    fun exportPresetsToCacheFile(
+        onlyCurrent: Boolean,
+        embedCustomAssets: Boolean = false,
+        exportsDir: File? = context?.cacheDir?.let { File(it, "exports") },
+    ): File? {
+        val dir = exportsDir ?: return null
+        val s = _uiState.value
+        val target = if (onlyCurrent) listOf(s.editingPreset) else s.presets
+        return runCatching {
+            val data = ToneInterchange.exportPresetsJson(
+                presets = target,
+                store = store,
+                embedCustomAssets = embedCustomAssets,
+            )
+            val stem = if (onlyCurrent) TonePresetStore.sanitizeFileName(s.editingPreset.name) else "Play_All_Presets"
+            dir.mkdirs()
+            val outFile = File(dir, "$stem.playtone")
+            TonePresetStore.writeAtomically(outFile, data)
+            outFile
+        }.onFailure { err ->
+            emitNotice(ToneNotice.RawError(err.message ?: "Export failed"))
+        }.getOrNull()
+    }
+
+    fun exportCurrentArrangementToCacheFile(
+        exportsDir: File? = context?.cacheDir?.let { File(it, "exports") },
+    ): File? {
+        val dir = exportsDir ?: return null
+        val snap = playbackPort?.playbackSnapshot?.value ?: return null
+        val track = snap.currentItem ?: return null
+        val s = _uiState.value
+        val arr = s.currentTrackArrangement ?: SongToneArrangement(
+            trackId = track.itemId.toString(),
+            trackTitle = track.title,
+            trackArtist = track.artist,
+            bpm = s.currentTrackBpm,
+            defaultPresetId = s.editingPreset.id,
+            defaultPresetName = s.editingPreset.name,
+            autoSwitchEnabled = true,
+            sections = emptyList(),
+        )
+        return runCatching {
+            val data = ToneInterchange.exportArrangementsJson(listOf(arr))
+            val stem = TonePresetStore.sanitizeFileName(track.title)
+            dir.mkdirs()
+            val outFile = File(dir, "$stem.playarr")
+            TonePresetStore.writeAtomically(outFile, data)
+            outFile
+        }.onFailure { err ->
+            emitNotice(ToneNotice.RawError(err.message ?: "Export failed"))
+        }.getOrNull()
+    }
+
+    suspend fun importInterchangeBytes(
+        data: ByteArray,
+        tracks: List<ToneTrackDescriptor>,
+        targetTrackId: String? = null,
+        forceTargetTrack: Boolean = false,
+    ): Boolean {
+        if (data.isEmpty() || data.size > ToneInterchange.MAX_FILE_BYTES) {
+            emitNotice(ToneNotice.FileTooLarge)
+            return false
+        }
+        return try {
+            val schema = ToneInterchange.detectSchema(data)
+            when (schema) {
+                PlayToneArrangementDocument.SCHEMA_V1 -> {
+                    val report = withContext(ioDispatcher) {
+                        ToneInterchange.importArrangementsJson(
+                            data = data,
+                            store = store,
+                            tracks = tracks,
+                            targetTrackId = targetTrackId,
+                            forceTargetTrack = forceTargetTrack,
+                        )
+                    }
+                    reloadArrangementsFromStore()
+                    emitNotice(ToneNotice.ArrangementsImported(report.importedArrangements.size))
+                    false
+                }
+                PlayTonePresetDocument.SCHEMA_V1 -> {
+                    val report = withContext(ioDispatcher) {
+                        ToneInterchange.importPresetsJson(
+                            data = data,
+                            store = store,
+                            conflictPolicy = PlayToneImportConflictPolicy.KEEP_BOTH,
+                            bundledAssetBytesResolver = assetByteLoader,
+                        )
+                    }
+                    reloadFromStore(selectPresetId = report.importedPresets.firstOrNull()?.id)
+                    emitNotice(ToneNotice.PresetsImported(report.importedPresets.size))
+                    true
+                }
+                else -> {
+                    emitNotice(ToneNotice.UnsupportedSchema)
+                    false
+                }
+            }
+        } catch (e: ToneInterchangeException.UnsupportedSchema) {
+            emitNotice(ToneNotice.UnsupportedSchema)
+            false
+        } catch (t: Throwable) {
+            emitNotice(ToneNotice.RawError(t.message ?: "Import failed"))
+            false
+        }
+    }
+
+    suspend fun importInterchangeUri(
+        uri: Uri,
+        tracks: List<MediaItem>,
+        targetTrackId: String? = null,
+        forceTargetTrack: Boolean = false,
+    ): Boolean {
+        val data = readBoundedUriBytes(uri) ?: return false
+        return importInterchangeBytes(
+            data = data,
+            tracks = tracks.map(ToneTrackDescriptor::fromMediaItem),
+            targetTrackId = targetTrackId,
+            forceTargetTrack = forceTargetTrack,
+        )
+    }
+
+    // MARK: - I/O Settings & Mix Balance
+
+    fun updateIOSettings(transform: (ToneIOSettings) -> ToneIOSettings) {
+        val old = _uiState.value.ioSettings
+        store.updateIOSettings(transform)
+        val updated = store.ioSettings
+        _uiState.update { it.copy(ioSettings = updated) }
+        playbackPort?.setBackingVolume(updated.backingMixLevel)
+        pushDSPParams()
+        if (old.bufferFrames != updated.bufferFrames || old.allowSpeakerOverride != updated.allowSpeakerOverride) {
+            AppDiagLog.log(
+                AppDiagLog.TAG_GUITAR,
+                "ioSettingsChanged buf=${updated.bufferFrames}f allowSpk=${updated.allowSpeakerOverride} iface=${updated.interfacePreset.wireName} inCh=${updated.inputChannel} live=${_uiState.value.liveMonitorEnabled}",
+            )
+        }
+        if (_uiState.value.liveMonitorEnabled &&
+            (old.bufferFrames != updated.bufferFrames || old.allowSpeakerOverride != updated.allowSpeakerOverride)
+        ) {
+            scope.launch { engageLiveStream(forceRebuild = true) }
+        }
+    }
+
+    fun selectInterfacePreset(preset: AudioInterfacePreset) {
+        updateIOSettings { it.withInterfacePreset(preset) }
+    }
+
+    // MARK: - Live Monitoring, Feedback Safety, Mic Permission & DI Audition
+
+    private val isFeedbackUnsafeRoute: Boolean
+        get() {
+            val r = _uiState.value.routeSummary
+            return r.isBuiltInSpeaker || !r.isWiredSafeOutput
+        }
+
+    fun toggleLiveMonitor() {
+        setLiveMonitor(!_uiState.value.liveMonitorEnabled)
+    }
+
+    fun setLiveMonitor(enabled: Boolean) {
+        refreshAudioRoute(autoRecognizeInterface = false)
+        val s = _uiState.value
+        AppDiagLog.log(
+            AppDiagLog.TAG_GUITAR,
+            "setLiveMonitor enabled=$enabled buf=${s.ioSettings.bufferFrames}f in=\"${s.routeSummary.inputName}\" out=\"${s.routeSummary.outputName}\" usb=${s.routeSummary.isUSBInterface} wired=${s.routeSummary.isWiredSafeOutput} sr=${s.routeSummary.sampleRateHz.toInt()}",
+        )
+        if (!enabled) {
+            flushRenderTelemetryIfNeeded(force = true, reason = "monitorOff")
+            _uiState.update {
+                it.copy(
+                    liveMonitorEnabled = false,
+                    isRecordingDI = false,
+                    feedbackSafetyBlocked = false,
+                    pendingPermissionAction = null,
+                )
+            }
+            pushDSPParams()
+            updateAudioStreamState()
+            return
+        }
+
+        if (isFeedbackUnsafeRoute && !s.ioSettings.allowSpeakerOverride) {
+            AppDiagLog.log(
+                AppDiagLog.TAG_GUITAR,
+                "setLiveMonitor blocked=feedbackSafety out=\"${s.routeSummary.outputName}\"",
+            )
+            _uiState.update {
+                it.copy(feedbackSafetyBlocked = true, liveMonitorEnabled = false)
+            }
+            pushDSPParams()
+            return
+        }
+
+        if (!fgsController.hasRecordAudioPermission()) {
+            _uiState.update { it.copy(pendingPermissionAction = PendingMicAction.LIVE_MONITOR) }
+            return
+        }
+
+        activateLiveMonitorAfterPermission()
+    }
+
+    fun onRecordAudioPermissionResult(granted: Boolean) {
+        val pending = _uiState.value.pendingPermissionAction
+        _uiState.update { it.copy(pendingPermissionAction = null) }
+        if (!granted) {
+            AppDiagLog.log(AppDiagLog.TAG_GUITAR, "micPermissionDenied pending=$pending")
+            if (pending == PendingMicAction.TUNER) {
+                _uiState.update { it.copy(tunerVisible = false, tunerMute = false) }
+            }
+            emitNotice(ToneNotice.MicPermissionDenied)
+            return
+        }
+        when (pending) {
+            PendingMicAction.LIVE_MONITOR -> activateLiveMonitorAfterPermission()
+            PendingMicAction.RECORD_DI -> activateRecordDIAfterPermission()
+            PendingMicAction.TUNER -> activateTunerAfterPermission()
+            null -> Unit
+        }
+    }
+
+    private fun activateLiveMonitorAfterPermission() {
+        refreshAudioRoute(autoRecognizeInterface = false)
+        val s = _uiState.value
+        if (isFeedbackUnsafeRoute && !s.ioSettings.allowSpeakerOverride) {
+            AppDiagLog.log(
+                AppDiagLog.TAG_GUITAR,
+                "setLiveMonitor blocked=feedbackSafetyPostPerm out=\"${s.routeSummary.outputName}\"",
+            )
+            _uiState.update { it.copy(feedbackSafetyBlocked = true, liveMonitorEnabled = false) }
+            pushDSPParams()
+            return
+        }
+        _uiState.update {
+            it.copy(
+                feedbackSafetyBlocked = false,
+                auditionMode = ToneAuditionMode.LIVE_INPUT,
+                liveMonitorEnabled = true,
+            )
+        }
+        loadAssetsForEditingPreset(force = false)
+        pushDSPParams()
+        scope.launch {
+            engageLiveStream(forceRebuild = false)
+            // Re-verify after stream activation
+            if (_uiState.value.liveMonitorEnabled && isFeedbackUnsafeRoute && !_uiState.value.ioSettings.allowSpeakerOverride) {
+                AppDiagLog.log(
+                    AppDiagLog.TAG_GUITAR,
+                    "setLiveMonitor blocked=feedbackSafetyPostActivate out=\"${_uiState.value.routeSummary.outputName}\"",
+                )
+                _uiState.update { it.copy(liveMonitorEnabled = false, feedbackSafetyBlocked = true) }
+                pushDSPParams()
+                updateAudioStreamState()
+            }
+        }
+    }
+
+    fun setAuditionMode(mode: ToneAuditionMode) {
+        if (mode == ToneAuditionMode.LIVE_INPUT) {
+            _uiState.update { it.copy(auditionMode = ToneAuditionMode.LIVE_INPUT) }
+            pushDSPParams()
+            updateAudioStreamState()
+            return
+        }
+        if (mode == ToneAuditionMode.RECORDED_DI && _telemetry.value.recordedDISeconds < 0.2f) {
+            return
+        }
+        _uiState.update { it.copy(auditionMode = mode) }
+        loadAssetsForEditingPreset(force = false)
+        pushDSPParams()
+        scope.launch {
+            if (_uiState.value.liveMonitorEnabled) {
+                engageLiveStream(forceRebuild = false)
+            } else {
+                engageOfflineAuditionStream()
+            }
+        }
+    }
+
+    fun toggleRecordDI() {
+        if (_uiState.value.isRecordingDI) {
+            _uiState.update { it.copy(isRecordingDI = false) }
+            pushDSPParams()
+            val m = ampEngine.readMeters(resetClip = false)
+            _telemetry.update { it.copy(recordedDISeconds = m.recordedDISeconds) }
+            if (m.recordedDISeconds >= 0.3f) {
+                _uiState.update { it.copy(auditionMode = ToneAuditionMode.RECORDED_DI) }
+                pushDSPParams()
+            }
+            updateAudioStreamState()
+            return
+        }
+        if (!fgsController.hasRecordAudioPermission()) {
+            _uiState.update { it.copy(pendingPermissionAction = PendingMicAction.RECORD_DI) }
+            return
+        }
+        activateRecordDIAfterPermission()
+    }
+
+    private fun activateRecordDIAfterPermission() {
+        ampEngine.clearRecordedDI()
+        _telemetry.update { it.copy(recordedDISeconds = 0f) }
+        _uiState.update {
+            it.copy(
+                auditionMode = ToneAuditionMode.LIVE_INPUT,
+                isRecordingDI = true,
+            )
+        }
+        pushDSPParams()
+        scope.launch { engageLiveStream(forceRebuild = false) }
+    }
+
+    fun clearRecordedDI() {
+        ampEngine.clearRecordedDI()
+        _telemetry.update { it.copy(recordedDISeconds = 0f) }
+        _uiState.update {
+            it.copy(
+                isRecordingDI = false,
+                auditionMode = if (it.auditionMode == ToneAuditionMode.RECORDED_DI) {
+                    ToneAuditionMode.LIVE_INPUT
+                } else {
+                    it.auditionMode
+                },
+            )
+        }
+        pushDSPParams()
+        updateAudioStreamState()
+    }
+
+    fun toggleTuner() {
+        val nextVisible = !_uiState.value.tunerVisible
+        AppDiagLog.log(AppDiagLog.TAG_GUITAR, "toggleTuner visible=$nextVisible")
+        if (!nextVisible) {
+            _uiState.update { it.copy(tunerVisible = false, tunerMute = false) }
+            pushDSPParams()
+            updateAudioStreamState()
+            return
+        }
+        _uiState.update { it.copy(tunerVisible = true) }
+        if (!fgsController.hasRecordAudioPermission()) {
+            _uiState.update { it.copy(pendingPermissionAction = PendingMicAction.TUNER) }
+            return
+        }
+        activateTunerAfterPermission()
+    }
+
+    private fun activateTunerAfterPermission() {
+        scope.launch {
+            if (activeStreamLiveInput != true) {
+                engageLiveStream(forceRebuild = false)
+            }
+            startMeterLoopIfNeeded()
+        }
+    }
+
+    fun setTunerMute(muted: Boolean) {
+        if (_uiState.value.tunerMute == muted) return
+        _uiState.update { it.copy(tunerMute = muted) }
+        pushDSPParams()
+    }
+
+    fun clearInputClipLatch() {
+        ampEngine.readMeters(resetClip = true)
+        _telemetry.update { it.clearClipLatches() }
+    }
+
+    // MARK: - AAudio Stream Engagement & Disconnect / Reroute State Machine (§2.4)
+
+    private suspend fun engageLiveStream(forceRebuild: Boolean) {
+        // Strict foreground-only FGS start (Amendment A1 / §2.5)
+        if (!isAppInForeground && !fgsController.isRunning) {
+            AppDiagLog.log(AppDiagLog.TAG_GUITAR, "engageLiveStream blocked: background without active FGS")
+            _uiState.update {
+                it.copy(liveMonitorEnabled = false, isRecordingDI = false, tunerVisible = false)
+            }
+            pushDSPParams()
+            emitNotice(ToneNotice.MicFgsStartBlocked)
+            return
+        }
+        if (!fgsController.isRunning) {
+            val started = fgsController.startIfAllowed()
+            if (!started) {
+                AppDiagLog.log(AppDiagLog.TAG_GUITAR, "engageLiveStream blocked: FGS start failed")
+                _uiState.update {
+                    it.copy(liveMonitorEnabled = false, isRecordingDI = false, tunerVisible = false)
+                }
+                pushDSPParams()
+                emitNotice(ToneNotice.MicFgsStartBlocked)
+                return
+            }
+        }
+
+        val route = _uiState.value.routeSummary
+        val bufFrames = _uiState.value.ioSettings.bufferFrames
+        val reqInCh = route.inputChannelCount.coerceIn(1, 16)
+        val alreadyRunningSame = !forceRebuild &&
+            activeStreamLiveInput == true &&
+            ampEngine.isAudioStreamRunning() &&
+            !ampEngine.isAudioStreamDisconnected() &&
+            activeStreamInputDeviceId == route.inputDeviceId &&
+            activeStreamOutputDeviceId == route.outputDeviceId
+
+        if (alreadyRunningSame) {
+            startMeterLoopIfNeeded()
+            return
+        }
+
+        val status = withContext(audioControlDispatcher) {
+            ampEngine.stopAudioStream()
+            ampEngine.startAudioStream(
+                liveInput = true,
+                inputDeviceId = route.inputDeviceId,
+                outputDeviceId = route.outputDeviceId,
+                bufferFrames = bufFrames,
+                requestedInputChannels = reqInCh,
+            )
+        }
+
+        if (status.running) {
+            activeStreamLiveInput = true
+            activeStreamInputDeviceId = route.inputDeviceId
+            activeStreamOutputDeviceId = route.outputDeviceId
+            refreshAudioRoute(autoRecognizeInterface = false, status = status)
+            reloadAssetsIfSampleRateChanged(status.sampleRate.toDouble())
+            startMeterLoopIfNeeded()
+        } else {
+            activeStreamLiveInput = null
+            fgsController.stop()
+            _uiState.update { it.copy(liveMonitorEnabled = false, isRecordingDI = false) }
+            pushDSPParams()
+            if (status.errorMessage.isNotBlank()) {
+                emitNotice(ToneNotice.RawError(status.errorMessage))
+            }
+        }
+    }
+
+    private suspend fun engageOfflineAuditionStream() {
+        if (!isAppInForeground) return
+        val route = _uiState.value.routeSummary
+        val bufFrames = _uiState.value.ioSettings.bufferFrames
+        val alreadyRunningSame = activeStreamLiveInput == false &&
+            ampEngine.isAudioStreamRunning() &&
+            !ampEngine.isAudioStreamDisconnected() &&
+            activeStreamOutputDeviceId == route.outputDeviceId
+        if (alreadyRunningSame) {
+            startMeterLoopIfNeeded()
+            return
+        }
+
+        val status = withContext(audioControlDispatcher) {
+            ampEngine.stopAudioStream()
+            ampEngine.startAudioStream(
+                liveInput = false,
+                inputDeviceId = 0,
+                outputDeviceId = route.outputDeviceId,
+                bufferFrames = bufFrames,
+                requestedInputChannels = 0,
+            )
+        }
+
+        if (status.running) {
+            activeStreamLiveInput = false
+            activeStreamInputDeviceId = 0
+            activeStreamOutputDeviceId = route.outputDeviceId
+            refreshAudioRoute(autoRecognizeInterface = false, status = status)
+            reloadAssetsIfSampleRateChanged(status.sampleRate.toDouble())
+            startMeterLoopIfNeeded()
+        } else {
+            activeStreamLiveInput = null
+            _uiState.update { it.copy(auditionMode = ToneAuditionMode.LIVE_INPUT) }
+            pushDSPParams()
+            if (status.errorMessage.isNotBlank()) {
+                emitNotice(ToneNotice.RawError(status.errorMessage))
+            }
+        }
+    }
+
+    private fun updateAudioStreamState() {
+        val s = _uiState.value
+        val needsLiveInput = s.liveMonitorEnabled || s.isRecordingDI || s.tunerVisible
+        val needsOfflineAudition = !needsLiveInput && s.auditionMode != ToneAuditionMode.LIVE_INPUT
+        if (needsLiveInput) {
+            startMeterLoopIfNeeded()
+            return
+        }
+        fgsController.stop()
+        if (needsOfflineAudition) {
+            scope.launch { engageOfflineAuditionStream() }
+            return
+        }
+        stopMeterLoop()
+        scope.launch(audioControlDispatcher) {
+            ampEngine.stopAudioStream()
+            activeStreamLiveInput = null
+        }
+    }
+
+    private fun reloadAssetsIfSampleRateChanged(actualSampleRate: Double) {
+        if (actualSampleRate > 1000.0 && abs(actualSampleRate - lastEngineSampleRate) > 1.0) {
+            AppDiagLog.log(
+                AppDiagLog.TAG_GUITAR,
+                "sampleRateChanged old=${lastEngineSampleRate.toInt()} new=${actualSampleRate.toInt()}",
+            )
+            lastEngineSampleRate = actualSampleRate
+            preloadBuiltInAuditionSamples()
+            loadAssetsForEditingPreset(force = true)
+        }
+    }
+
+    // MARK: - Audio Route Monitoring & Debounced Recovery (§2.4)
+
+    fun refreshAudioRoute(autoRecognizeInterface: Boolean, status: NativeAudioStatus? = null) {
+        val effectiveStatus = status ?: if (activeStreamLiveInput != null) ampEngine.getAudioStatus() else null
+        val query = routeMonitor.queryRoute(effectiveStatus)
+        preferredUsbOutputDevice = query.preferredUsbOutputDevice
+        playbackPort?.setPreferredAudioDevice(query.preferredUsbOutputDevice)
+        _uiState.update { it.copy(routeSummary = query.summary) }
+
+        if (autoRecognizeInterface && query.summary.isUSBInterface) {
+            val lower = "${query.summary.inputName} ${query.summary.outputName}".lowercase(Locale.ROOT)
+            val curPreset = _uiState.value.ioSettings.interfacePreset
+            when {
+                lower.contains("id14") || lower.contains("audient") -> {
+                    if (curPreset != AudioInterfacePreset.AUDIENT_ID14_MK2 &&
+                        curPreset != AudioInterfacePreset.AUDIENT_ID14_MK1
+                    ) {
+                        selectInterfacePreset(AudioInterfacePreset.AUDIENT_ID14_MK2)
+                    }
+                }
+                lower.contains("ai-1") || lower.contains("rode") || lower.contains("røde") -> {
+                    if (curPreset != AudioInterfacePreset.RODE_AI1) {
+                        selectInterfacePreset(AudioInterfacePreset.RODE_AI1)
+                    }
+                }
+                lower.contains("scarlett") || lower.contains("focusrite") -> {
+                    if (curPreset != AudioInterfacePreset.SCARLETT_GEN4) {
+                        selectInterfacePreset(AudioInterfacePreset.SCARLETT_GEN4)
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun onSystemAudioRouteChanged(forceDisconnected: Boolean = false) {
+        val prevRoute = _uiState.value.routeSummary
+        val query = routeMonitor.queryRoute(null)
+        val newRoute = query.summary
+        val deviceChanged = newRoute.inputDeviceId != prevRoute.inputDeviceId ||
+            newRoute.outputDeviceId != prevRoute.outputDeviceId ||
+            newRoute.isUSBInterface != prevRoute.isUSBInterface ||
+            newRoute.isWiredSafeOutput != prevRoute.isWiredSafeOutput
+
+        val disconnected = forceDisconnected || ampEngine.isAudioStreamDisconnected()
+        if (!disconnected && !deviceChanged) {
+            return
+        }
+
+        // Immediate feedback safety check on unplug before debounce
+        val s = _uiState.value
+        val newUnsafe = newRoute.isBuiltInSpeaker || !newRoute.isWiredSafeOutput
+        if (s.liveMonitorEnabled && newUnsafe && !s.ioSettings.allowSpeakerOverride) {
+            AppDiagLog.log(AppDiagLog.TAG_GUITAR, "routeUnplug immediate feedback safety disengage")
+            _uiState.update {
+                it.copy(
+                    routeSummary = newRoute,
+                    liveMonitorEnabled = false,
+                    feedbackSafetyBlocked = true,
+                )
+            }
+            pushDSPParams()
+            val stillNeedsLive = _uiState.value.isRecordingDI || _uiState.value.tunerVisible
+            if (!stillNeedsLive) {
+                fgsController.stop()
+            }
+        }
+
+        // Teardown immediately on audioControlDispatcher when stream was running
+        if (activeStreamLiveInput != null || disconnected) {
+            scope.launch(audioControlDispatcher) {
+                ampEngine.stopAudioStream()
+                activeStreamLiveInput = null
+            }
+        }
+
+        // Debounce 350 ms for dual-endpoint USB plug/unplug events
+        routeDebounceJob?.cancel()
+        routeDebounceJob = scope.launch {
+            if (routeDebounceMs > 0L) delay(routeDebounceMs)
+            refreshAudioRoute(autoRecognizeInterface = true)
+            val cur = _uiState.value
+            val needsLiveInput = cur.liveMonitorEnabled || cur.isRecordingDI || cur.tunerVisible
+            val needsOfflineAudition = !needsLiveInput && cur.auditionMode != ToneAuditionMode.LIVE_INPUT
+            AppDiagLog.log(
+                AppDiagLog.TAG_GUITAR,
+                "routeRecover live=${cur.liveMonitorEnabled} audition=${cur.auditionMode.wireName} fg=$isAppInForeground in=\"${cur.routeSummary.inputName}\" out=\"${cur.routeSummary.outputName}\"",
+            )
+            when {
+                needsLiveInput -> {
+                    if (cur.liveMonitorEnabled && isFeedbackUnsafeRoute && !cur.ioSettings.allowSpeakerOverride) {
+                        _uiState.update { it.copy(liveMonitorEnabled = false, feedbackSafetyBlocked = true) }
+                        pushDSPParams()
+                        if (!cur.isRecordingDI && !cur.tunerVisible) {
+                            fgsController.stop()
+                            stopMeterLoop()
+                        }
+                    } else if (!isAppInForeground && !fgsController.isRunning) {
+                        _uiState.update {
+                            it.copy(liveMonitorEnabled = false, isRecordingDI = false, tunerVisible = false)
+                        }
+                        pushDSPParams()
+                        stopMeterLoop()
+                    } else {
+                        engageLiveStream(forceRebuild = true)
+                    }
+                }
+                needsOfflineAudition -> {
+                    if (isAppInForeground) {
+                        engageOfflineAuditionStream()
+                    } else {
+                        stopMeterLoop()
+                    }
+                }
+                else -> {
+                    fgsController.stop()
+                    stopMeterLoop()
+                }
+            }
+        }
+    }
+
+    // MARK: - Background DSP Asset Loader (Zero UI Stutter, Monotonic Generation)
+
+    private fun preloadBuiltInAuditionSamples() {
+        val pairs = TonePackCatalog.builtInAuditionModes.mapNotNull { mode ->
+            val path = TonePackCatalog.bundledAuditionAssetPath(mode) ?: return@mapNotNull null
+            mode.dspOrdinal to path
+        }
+        if (pairs.isEmpty()) return
+        scope.launch(ioDispatcher) {
+            for ((ordinal, relPath) in pairs) {
+                val bytes = assetByteLoader(relPath) ?: continue
+                ampEngine.loadAuditionSampleWavBytes(ordinal, bytes)
+            }
+        }
+    }
+
+    private fun loadAssetsForEditingPreset(force: Boolean) {
+        val p = _uiState.value.editingPreset
+        val ampId = p.ampNamAssetId
+        val pedalId = if (p.driveMode == ToneDriveMode.PEDAL_NAM) p.pedalNamAssetId else null
+        val irId = p.cabIrAssetId
+
+        val needAmp = force || ampId != lastLoadedAmpId
+        val needPedal = force || pedalId != lastLoadedPedalId
+        val needIr = force || irId != lastLoadedIrId
+        if (!needAmp && !needPedal && !needIr) return
+
+        lastLoadedAmpId = ampId
+        lastLoadedPedalId = pedalId
+        lastLoadedIrId = irId
+
+        val ampAsset = ampId?.let { store.asset(it) }
+        val pedalAsset = pedalId?.let { store.asset(it) }
+        val irAsset = irId?.let { store.asset(it) }
+
+        loadGeneration++
+        val gen = loadGeneration
+        _uiState.update { it.copy(isLoadingAssets = true) }
+
+        val startMs = System.currentTimeMillis()
+        scope.launch {
+            val result = withContext(ioDispatcher) {
+                var ampInfo: NativeNamModelInfo? = null
+                var pedalInfo: NativeNamModelInfo? = null
+                var errMsg: String? = null
+
+                if (needAmp) {
+                    if (ampAsset != null) {
+                        val r = loadNamForSlot(ampAsset, isAmp = true)
+                        ampInfo = r.info
+                        if (r.errorMessage != null) errMsg = r.errorMessage
+                    } else {
+                        ampEngine.clearAmpNam()
+                    }
+                }
+                if (needPedal) {
+                    if (pedalAsset != null) {
+                        val r = loadNamForSlot(pedalAsset, isAmp = false)
+                        pedalInfo = r.info
+                        if (r.errorMessage != null) errMsg = r.errorMessage
+                    } else {
+                        ampEngine.clearPedalNam()
+                    }
+                }
+                if (needIr) {
+                    if (irAsset != null) {
+                        val irErr = loadIrAsset(irAsset)
+                        if (irErr != null) errMsg = irErr
+                    } else {
+                        ampEngine.clearCabIr()
+                    }
+                }
+                Triple(ampInfo, pedalInfo, errMsg)
+            }
+
+            val elapsedMs = System.currentTimeMillis() - startMs
+            val (loadedAmp, loadedPedal, errMsg) = result
+            val ampDesc = loadedAmp?.let { "${it.architecture}(${it.sampleRate.toInt()}Hz,w=${it.weightCount})" }
+                ?: if (needAmp) (ampId ?: "clear") else "keep"
+            val pedalDesc = loadedPedal?.let { "${it.architecture}(${it.sampleRate.toInt()}Hz,w=${it.weightCount})" }
+                ?: if (needPedal) (pedalId ?: "clear") else "keep"
+            AppDiagLog.log(
+                AppDiagLog.TAG_GUITAR,
+                "loadAssets done elapsedMs=$elapsedMs amp=$ampDesc pedal=$pedalDesc ir=${if (needIr) (irId ?: "clear") else "keep"} err=${errMsg ?: "none"}",
+            )
+
+            if (gen != loadGeneration) return@launch
+            _uiState.update { s ->
+                s.copy(
+                    activeAmpInfo = if (needAmp) loadedAmp else s.activeAmpInfo,
+                    activePedalInfo = if (needPedal) loadedPedal else s.activePedalInfo,
+                    isLoadingAssets = false,
+                )
+            }
+            if (errMsg != null && ampEngine.isNativeAvailable) {
+                emitNotice(ToneNotice.RawError(errMsg))
+            }
+        }
+    }
+
+    private fun loadNamForSlot(asset: ToneAssetDescriptor, isAmp: Boolean): NativeNamLoadResult {
+        val comp = asset.stageGainCompensationDb
+        return when (val src = asset.source) {
+            is ToneAssetSource.Bundled -> {
+                val bytes = assetByteLoader(src.relativePath)
+                    ?: return NativeNamLoadResult(null, "Missing bundled asset ${src.relativePath}")
+                if (isAmp) ampEngine.loadAmpNamJsonBytes(bytes, comp)
+                else ampEngine.loadPedalNamJsonBytes(bytes, comp)
+            }
+            is ToneAssetSource.Cached, is ToneAssetSource.Imported -> {
+                val file = store.resolveCustomFile(asset)
+                    ?: return NativeNamLoadResult(null, "Missing cached file for ${asset.id}")
+                if (isAmp) ampEngine.loadAmpNamFile(file.absolutePath, comp)
+                else ampEngine.loadPedalNamFile(file.absolutePath, comp)
+            }
+        }
+    }
+
+    private fun loadIrAsset(asset: ToneAssetDescriptor): String? = when (val src = asset.source) {
+        is ToneAssetSource.Bundled -> {
+            val bytes = assetByteLoader(src.relativePath)
+                ?: return "Missing bundled IR ${src.relativePath}"
+            ampEngine.loadCabIrWavBytes(bytes)
+        }
+        is ToneAssetSource.Cached, is ToneAssetSource.Imported -> {
+            val file = store.resolveCustomFile(asset)
+                ?: return "Missing cached IR for ${asset.id}"
+            ampEngine.loadCabIrFile(file.absolutePath)
+        }
+    }
+
+    private fun pushDSPParams() {
+        val s = _uiState.value
+        val packed = s.editingPreset.toPackedParameters(
+            io = s.ioSettings,
+            monitorEnabled = s.liveMonitorEnabled,
+            tunerMute = s.tunerVisible && s.tunerMute,
+            auditionMode = s.auditionMode,
+            recordDI = s.isRecordingDI,
+            trackBpm = s.currentTrackBpm,
+            sectionLevelOffsetDb = activeSectionLevelOffsetDb,
+            sectionPan = activeSectionPan,
+        )
+        ampEngine.updateParametersPacked(packed.bools, packed.ints, packed.floats)
+    }
+
+    // MARK: - 30 Hz Metering, Off-Main 15 Hz Tuner & Real-Time Render Telemetry (P2)
+
+    private fun startMeterLoopIfNeeded() {
+        if (meterLoopJob?.isActive == true) return
+        lastMeterTickMs = System.currentTimeMillis()
+        perfTick = 0
+        perfReportTick = 0
+        meterLoopJob = scope.launch {
+            while (isActive) {
+                delay(meterPollIntervalMs)
+                pollMetersOnce()
+            }
+        }
+    }
+
+    private fun stopMeterLoop() {
+        flushRenderTelemetryIfNeeded(force = true, reason = "stopTimer")
+        meterLoopJob?.cancel()
+        meterLoopJob = null
+        lastMeterTickMs = 0L
+        _telemetry.update { it.resetLiveMeters() }
+    }
+
+    internal fun pollMetersOnce() {
+        val nowMs = System.currentTimeMillis()
+        if (lastMeterTickMs > 0L) {
+            val gapMs = nowMs - lastMeterTickMs
+            if (gapMs >= 120L && nowMs - lastHitchLogMs >= 2000L) {
+                lastHitchLogMs = nowMs
+                val s = _uiState.value
+                AppDiagLog.log(
+                    AppDiagLog.TAG_UI_HITCH,
+                    "meterTimerGapMs=$gapMs playing=${playbackPort?.playbackSnapshot?.value?.isPlaying ?: false} live=${s.liveMonitorEnabled} tuner=${s.tunerVisible} meterUI=$isMeterUIVisible",
+                )
+            }
+        }
+        lastMeterTickMs = nowMs
+
+        // Poll native AAudio disconnect state at 30 Hz (§2.3 / §2.4)
+        if (activeStreamLiveInput != null && ampEngine.isAudioStreamDisconnected()) {
+            onSystemAudioRouteChanged(forceDisconnected = true)
+            return
+        }
+
+        val s = _uiState.value
+        val shouldPublishUI = isMeterUIVisible || s.tunerVisible || s.isRecordingDI
+        if (shouldPublishUI) {
+            val m = ampEngine.readMeters(resetClip = false)
+            _telemetry.update {
+                it.withAppliedMeters(
+                    inputPeak = m.inputPeakLinear,
+                    outputPeak = m.outputPeakLinear,
+                    inputClipped = m.inputClipped,
+                    limiterActive = m.limiterActive,
+                    recordedDISeconds = m.recordedDISeconds,
+                )
+            }
+            if (s.isRecordingDI && !m.isRecordingDI && m.recordedDISeconds >= 14.9f) {
+                toggleRecordDI()
+            }
+            if (s.tunerVisible) {
+                tunerTick++
+                if (tunerTick >= 2 && !tunerInFlight) {
+                    tunerTick = 0
+                    tunerInFlight = true
+                    scope.launch {
+                        val tr = withContext(ioDispatcher) { ampEngine.computeTunerReading() }
+                        tunerInFlight = false
+                        if (!_uiState.value.tunerVisible) return@launch
+                        val label = if (tr.valid) TunerNoteFormatter.noteLabel(tr.midiNote) else "--"
+                        _telemetry.update {
+                            it.withAppliedTuner(
+                                valid = tr.valid,
+                                frequencyHz = tr.frequencyHz,
+                                noteLabel = label,
+                                cents = tr.centsOffset,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        perfTick++
+        perfReportTick++
+        if (perfTick >= 30) {
+            perfTick = 0
+            val peek = ampEngine.peekRenderTelemetry()
+            val hasSpike = peek.overrunCount > 0 || peek.lateGapCount > 0 || peek.pullErrorCount > 0
+            if (hasSpike && nowMs - lastSpikeLogMs >= 2000L) {
+                lastSpikeLogMs = nowMs
+                perfReportTick = 0
+                flushRenderTelemetryIfNeeded(force = true, reason = "spike")
+            } else if (perfReportTick >= 150) {
+                perfReportTick = 0
+                flushRenderTelemetryIfNeeded(force = false, reason = "periodic")
+            }
+        }
+
+        gcTick++
+        if (gcTick >= 60) {
+            gcTick = 0
+            scope.launch(ioDispatcher) { ampEngine.collectGarbage() }
+        }
+    }
+
+    fun flushRenderTelemetryIfNeeded(force: Boolean, reason: String) {
+        val snap = ampEngine.drainRenderTelemetry()
+        if (snap.callbackCount <= 0L) return
+        val hasIssue = snap.overrunCount > 0 || snap.lateGapCount > 0 || snap.pullErrorCount > 0
+        if (!force && !hasIssue && !_uiState.value.isRigAudioActive) return
+        val tag = if (hasIssue) AppDiagLog.TAG_AUDIO_PERF_SPIKE else AppDiagLog.TAG_AUDIO_PERF
+        val audioStatus = ampEngine.getAudioStatus()
+        val mode = when (activeStreamLiveInput) {
+            true -> "liveInput"
+            false -> "offlineAudition"
+            null -> "none"
+        }
+        val line = formatRenderTelemetry(
+            t = snap,
+            status = audioStatus,
+            reason = reason,
+            mode = mode,
+            isPlaying = playbackPort?.playbackSnapshot?.value?.isPlaying ?: false,
+        )
+        AppDiagLog.log(tag, line)
+    }
+
+    /** Snapshot lines appended to diagnostic log exports (calls `flushRenderTelemetryIfNeeded`). */
+    fun diagnosticsLines(): List<String> {
+        flushRenderTelemetryIfNeeded(force = true, reason = "diagExport")
+        val s = _uiState.value
+        val status = ampEngine.getAudioStatus()
+        val perf = ampEngine.peekRenderTelemetry()
+        val lines = ArrayList<String>(3)
+        lines.add(
+            "AudioRoute: in=\"${s.routeSummary.inputName}\"(id=${s.routeSummary.inputDeviceId},ch=${s.routeSummary.inputChannelCount}) " +
+                "out=\"${s.routeSummary.outputName}\"(id=${s.routeSummary.outputDeviceId}) usb=${s.routeSummary.isUSBInterface} " +
+                "wired=${s.routeSummary.isWiredSafeOutput} sr=${s.routeSummary.sampleRateHz.toInt()} " +
+                "rtl=${String.format(Locale.US, "%.1f", s.routeSummary.roundTripLatencyMs)}ms " +
+                "perfMode=${if (status.outputLowLatency) "LOW_LATENCY" else "NONE"} " +
+                "sharing=in:${if (status.inputSharingExclusive) "EXCL" else "SHARED"},out:${if (status.outputSharingExclusive) "EXCL" else "SHARED"} " +
+                "burst=in:${status.inputBurstFrames},out:${status.outputBurstFrames} " +
+                "xruns=in:${status.inputXRuns},out:${status.outputXRuns} underruns=${status.ringUnderruns} overruns=${status.ringOverruns}",
+        )
+        val p = s.editingPreset
+        val ampLabel = s.activeAmpInfo?.let { "${it.architecture} ${it.sampleRate.toInt()}Hz w=${it.weightCount}" }
+            ?: (p.ampNamAssetId ?: "none")
+        val pedalLabel = if (p.driveMode == ToneDriveMode.PEDAL_NAM) {
+            s.activePedalInfo?.let { "${it.architecture} ${it.sampleRate.toInt()}Hz w=${it.weightCount}" }
+                ?: (p.pedalNamAssetId ?: "none")
+        } else {
+            p.driveMode.wireName
+        }
+        lines.add(
+            "GuitarRig: live=${s.liveMonitorEnabled} audition=${s.auditionMode.wireName} tuner=${s.tunerVisible} " +
+                "reqBuf=${s.ioSettings.bufferFrames}f preset=\"${p.name}\" " +
+                "drive=${if (p.driveEnabled) pedalLabel else "off"} " +
+                "amp=${if (p.ampEnabled) ampLabel else "off"} " +
+                "ir=${if (p.cabEnabled) (p.cabIrAssetId ?: "none") else "off"}",
+        )
+        lines.add(
+            "RenderPerf: opt=${if (perf.dspOptimized) 1 else 0} lifeCb=${perf.lifetimeCallbacks} " +
+                "lifeOverruns=${perf.lifetimeOverruns} lifeLateGaps=${perf.lifetimeLateGaps} " +
+                "lifePullErr=${perf.lifetimePullErrors} lifeMaxRenderUs=${perf.lifetimeMaxRenderNs / 1000L} " +
+                "lifeMaxGapUs=${perf.lifetimeMaxGapNs / 1000L} lastFrames=${perf.lastFrames} " +
+                "resample=amp:${if (perf.ampResampling) 1 else 0},pedal:${if (perf.pedalResampling) 1 else 0} " +
+                "irTail=${perf.irTailPartitions}",
+        )
+        return lines
+    }
+
+    fun cacheSizeBytes(): Long = store.cacheSizeBytes()
+
+    fun flush() = store.flush()
+
+    // MARK: - Local File Import (.nam / .wav)
+
+    fun importLocalToneBytes(
+        data: ByteArray,
+        fileName: String,
+        targetSlot: ToneAssetKind,
+    ): ToneAssetDescriptor? {
+        if (data.isEmpty() || data.size > ToneInterchange.MAX_FILE_BYTES) {
+            emitNotice(ToneNotice.FileTooLarge)
+            return null
+        }
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val isRiffWav = ToneInterchange.isValidWavHeader(data)
+        val isIr = ext == "wav" || isRiffWav
+        val isNam = ext == "nam" || (!isIr && data.firstOrNull() == '{'.code.toByte())
+        if (!isIr && !isNam) {
+            emitNotice(ToneNotice.UnsupportedToneFile)
+            return null
+        }
+        val resolvedKind = if (isIr) {
+            ToneAssetKind.IR
+        } else if (targetSlot == ToneAssetKind.IR) {
+            ToneAssetKind.AMP
+        } else {
+            targetSlot
+        }
+        val stem = fileName.substringAfterLast('/').substringBeforeLast('.', fileName)
+        return runCatching {
+            val asset = store.saveAssetData(
+                data = data,
+                suggestedFileName = fileName,
+                name = stem,
+                author = "Local File",
+                kind = resolvedKind,
+                architecture = if (isIr) "IR WAV" else "NAM",
+                summary = fileName,
+            )
+            _uiState.update { it.copy(customAssets = store.customAssets) }
+            applyImportedAsset(asset, preferredSlot = resolvedKind)
+            asset
+        }.onFailure { err ->
+            emitNotice(ToneNotice.RawError(err.message ?: "Import failed"))
+        }.getOrNull()
+    }
+
+    suspend fun importLocalToneUri(
+        uri: Uri,
+        displayName: String? = null,
+        targetSlot: ToneAssetKind,
+    ): ToneAssetDescriptor? {
+        val data = readBoundedUriBytes(uri) ?: return null
+        val name = displayName.nonBlankOrNull() ?: resolveUriDisplayName(uri) ?: "tone_asset.nam"
+        return withContext(ioDispatcher) {
+            importLocalToneBytes(data, name, targetSlot)
+        }
+    }
+
+    fun removeCustomAsset(id: String) {
+        store.removeCustomAsset(id)
+        var needsReload = false
+        val cur = _uiState.value.editingPreset
+        var nextPreset = cur
+        if (cur.ampNamAssetId == id) {
+            nextPreset = nextPreset.copy(ampNamAssetId = null)
+            lastLoadedAmpId = null
+            needsReload = true
+        }
+        if (cur.pedalNamAssetId == id) {
+            nextPreset = nextPreset.copy(pedalNamAssetId = null)
+            lastLoadedPedalId = null
+            needsReload = true
+        }
+        if (cur.cabIrAssetId == id) {
+            nextPreset = nextPreset.copy(cabIrAssetId = null)
+            lastLoadedIrId = null
+            needsReload = true
+        }
+        if (lastLoadedAmpId == id) lastLoadedAmpId = null
+        if (lastLoadedPedalId == id) lastLoadedPedalId = null
+        if (lastLoadedIrId == id) lastLoadedIrId = null
+
+        _uiState.update { s ->
+            s.copy(
+                customAssets = store.customAssets,
+                presets = store.presets,
+                editingPreset = nextPreset,
+                activeAmpInfo = if (cur.ampNamAssetId == id) null else s.activeAmpInfo,
+                activePedalInfo = if (cur.pedalNamAssetId == id) null else s.activePedalInfo,
+                hasUnsavedChanges = computeDirtyFlag(nextPreset),
+            )
+        }
+        if (needsReload) {
+            loadAssetsForEditingPreset(force = true)
+            pushDSPParams()
+        }
+    }
+
+    // MARK: - TONE3000 OAuth 2.0 PKCE + REST
+
+    fun saveTone3000PublishableKey(key: String) {
+        tone3000.publishableKey = key
+        _uiState.update {
+            it.copy(tone3000PublishableKey = tone3000.publishableKey, tone3000Error = null)
+        }
+    }
+
+    fun signOutTone3000() {
+        tone3000.signOut()
+        _uiState.update {
+            it.copy(
+                tone3000SignedIn = false,
+                tone3000Results = emptyList(),
+                tone3000Error = null,
+            )
+        }
+    }
+
+    /** Generates & persists a PKCE pair in [ToneSecretStore] and emits the authorize URL for Browser launch. */
+    fun startTone3000OAuth(
+        selectToneFlow: Boolean,
+        format: String = "nam",
+    ): String? {
+        _uiState.update { it.copy(tone3000Error = null) }
+        val pkce = Tone3000PKCEPair.generate()
+        return try {
+            val authUri = tone3000.buildAuthorizeUrl(
+                pkce = pkce,
+                selectToneFlow = selectToneFlow,
+                format = format,
+            )
+            tone3000.savePendingPkce(pkce)
+            val urlStr = authUri.toString()
+            _openOAuthUrlEvents.tryEmit(urlStr)
+            urlStr
+        } catch (t: Throwable) {
+            _uiState.update { it.copy(tone3000Error = t.message) }
+            null
+        }
+    }
+
+    fun handleOAuthCallbackUri(uri: Uri) {
+        handleOAuthCallbackUriString(uri.toString())
+    }
+
+    fun handleOAuthCallbackUriString(uriString: String) {
+        val pending = tone3000.loadPendingPkce()
+        if (pending == null) {
+            _uiState.update { it.copy(tone3000Error = "No pending OAuth session — please try signing in again.") }
+            return
+        }
+        scope.launch {
+            try {
+                val parsed = Tone3000Client.parseCallbackUrl(URI(uriString), expectedState = pending.state)
+                _uiState.update { it.copy(tone3000Loading = true, tone3000Error = null) }
+                tone3000.exchangeCodeForToken(parsed.code, pending)
+                tone3000.clearPendingPkce()
+                if (parsed.selectedToneId != null) {
+                    tone3000.pendingWebSelectedToneId = parsed.selectedToneId
+                }
+                _uiState.update {
+                    it.copy(
+                        tone3000SignedIn = tone3000.isSignedIn,
+                        tone3000Loading = false,
+                        pendingWebSelectedToneId = parsed.selectedToneId ?: it.pendingWebSelectedToneId,
+                    )
+                }
+            } catch (t: Throwable) {
+                tone3000.clearPendingPkce()
+                _uiState.update {
+                    it.copy(tone3000Loading = false, tone3000Error = t.message)
+                }
+            }
+        }
+    }
+
+    fun consumePendingWebSelectedToneId(): String? {
+        val id = _uiState.value.pendingWebSelectedToneId ?: tone3000.pendingWebSelectedToneId
+        tone3000.pendingWebSelectedToneId = null
+        _uiState.update { it.copy(pendingWebSelectedToneId = null) }
+        return id
+    }
+
+    suspend fun fetchTone3000Catalog(
+        feed: Tone3000Feed,
+        query: String,
+        gear: Tone3000GearFilter,
+    ) {
+        _uiState.update { it.copy(tone3000Error = null, tone3000Loading = true) }
+        try {
+            val results = tone3000.fetchTones(feed = feed, query = query, gear = gear)
+            _uiState.update { it.copy(tone3000Results = results, tone3000Loading = false) }
+        } catch (t: Throwable) {
+            _uiState.update { it.copy(tone3000Error = t.message, tone3000Loading = false) }
+        }
+    }
+
+    suspend fun fetchTone3000Models(toneId: String): List<Tone3000ModelVariant> =
+        tone3000.fetchModels(toneId)
+
+    suspend fun fetchTone3000Detail(toneId: String): Tone3000ToneSummary =
+        tone3000.fetchToneDetail(toneId)
+
+    suspend fun downloadAndApplyTone3000Variant(
+        tone: Tone3000ToneSummary,
+        variant: Tone3000ModelVariant,
+        preferredSlot: ToneAssetKind? = null,
+    ): ToneAssetDescriptor {
+        val data = tone3000.downloadModelData(variant)
+        val kind = resolveDownloadedKind(tone, variant, data, preferredSlot)
+        val stageLabel = deriveStageLabel(tone.title, variant)
+        val displayTitle = if (variant.name.equals(tone.title, ignoreCase = true)) {
+            tone.title
+        } else {
+            "${tone.title} ($stageLabel)"
+        }
+        val asset = withContext(ioDispatcher) {
+            store.saveAssetData(
+                data = data,
+                suggestedFileName = "${tone.title}_${variant.sizeLabel}.${variant.fileExtension}",
+                name = displayTitle,
+                author = tone.creator,
+                kind = kind,
+                architecture = variant.architecture,
+                toneId = tone.id,
+                modelId = variant.id,
+                summary = tone.description,
+                remoteImageUrl = tone.primaryImageUrl,
+                familyId = "tone3000.${tone.id}",
+                familyName = tone.title,
+                stageLabel = stageLabel,
+                stageOrder = 0,
+            )
+        }
+        _uiState.update { it.copy(customAssets = store.customAssets) }
+        applyImportedAsset(asset, preferredSlot = kind)
+
+        tone.primaryImageUrl?.let { imgUrl ->
+            scope.launch(ioDispatcher) {
+                runCatching {
+                    val imgBytes = tone3000.downloadImageData(imgUrl)
+                    store.saveAssetImage(imgBytes, listOf(asset.id), fileKey = "t3k_${tone.id}", remoteUrl = imgUrl)
+                    _uiState.update { it.copy(customAssets = store.customAssets) }
+                }
+            }
+        }
+        return asset
+    }
+
+    suspend fun downloadAndApplyTone3000Pack(
+        tone: Tone3000ToneSummary,
+        variants: List<Tone3000ModelVariant>,
+        preferredSlot: ToneAssetKind? = null,
+        onProgress: (Int, Int) -> Unit = { _, _ -> },
+    ): List<ToneAssetDescriptor> {
+        val seen = HashSet<String>()
+        val chosen = variants.filter { seen.add(it.id) }.take(6)
+        if (chosen.isEmpty()) return emptyList()
+        val total = chosen.size
+
+        val downloaded = ArrayList<Pair<Tone3000ModelVariant, ByteArray>>(total)
+        for ((idx, variant) in chosen.withIndex()) {
+            onProgress(idx + 1, total)
+            val data = tone3000.downloadModelData(variant)
+            downloaded.add(variant to data)
+        }
+
+        val saved = withContext(ioDispatcher) {
+            downloaded.mapIndexed { idx, (variant, data) ->
+                val kind = resolveDownloadedKind(tone, variant, data, preferredSlot)
+                val stageLabel = deriveStageLabel(tone.title, variant)
+                store.saveAssetData(
+                    data = data,
+                    suggestedFileName = "${tone.title}_${idx + 1}_${variant.sizeLabel}.${variant.fileExtension}",
+                    name = "${tone.title} ($stageLabel)",
+                    author = tone.creator,
+                    kind = kind,
+                    architecture = variant.architecture,
+                    toneId = tone.id,
+                    modelId = variant.id,
+                    summary = tone.description,
+                    remoteImageUrl = tone.primaryImageUrl,
+                    familyId = "tone3000.${tone.id}",
+                    familyName = tone.title,
+                    stageLabel = stageLabel,
+                    stageOrder = idx,
+                )
+            }
+        }
+
+        _uiState.update { it.copy(customAssets = store.customAssets) }
+        saved.firstOrNull()?.let { first ->
+            applyImportedAsset(first, preferredSlot = first.kind)
+        }
+        emitNotice(ToneNotice.PackLoaded(tone.title, saved.size))
+
+        tone.primaryImageUrl?.let { imgUrl ->
+            if (saved.isNotEmpty()) {
+                val ids = saved.map { it.id }
+                scope.launch(ioDispatcher) {
+                    runCatching {
+                        val imgBytes = tone3000.downloadImageData(imgUrl)
+                        store.saveAssetImage(imgBytes, ids, fileKey = "t3k_${tone.id}", remoteUrl = imgUrl)
+                        _uiState.update { it.copy(customAssets = store.customAssets) }
+                    }
+                }
+            }
+        }
+        return saved
+    }
+
+    // MARK: - Internal Helpers
+
+    private fun resolveDownloadedKind(
+        tone: Tone3000ToneSummary,
+        variant: Tone3000ModelVariant,
+        data: ByteArray,
+        preferredSlot: ToneAssetKind?,
+    ): ToneAssetKind {
+        val isIr = variant.fileExtension == "wav" ||
+            ToneInterchange.isValidWavHeader(data) ||
+            (tone.isIR && variant.fileExtension != "nam")
+        return when {
+            isIr -> ToneAssetKind.IR
+            tone.isFullRig -> ToneAssetKind.FULL_RIG
+            preferredSlot == ToneAssetKind.PEDAL -> ToneAssetKind.PEDAL
+            preferredSlot == ToneAssetKind.AMP -> ToneAssetKind.AMP
+            else -> tone.inferredKind
+        }
+    }
+
+    private suspend fun readBoundedUriBytes(uri: Uri): ByteArray? = withContext(ioDispatcher) {
+        val ctx = context ?: return@withContext null
+        runCatching {
+            ctx.contentResolver.openInputStream(uri)?.use { stream ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > ToneInterchange.MAX_FILE_BYTES) {
+                        emitNotice(ToneNotice.FileTooLarge)
+                        return@withContext null
+                    }
+                    out.write(buf, 0, n)
+                }
+                if (total == 0) {
+                    emitNotice(ToneNotice.UnsupportedToneFile)
+                    null
+                } else {
+                    out.toByteArray()
+                }
+            }
+        }.onFailure { err ->
+            emitNotice(ToneNotice.RawError(err.message ?: "Failed to read file"))
+        }.getOrNull()
+    }
+
+    private fun resolveUriDisplayName(uri: Uri): String? {
+        val ctx = context ?: return uri.lastPathSegment
+        return runCatching {
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull() ?: uri.lastPathSegment
+    }
+
+    private fun emitNotice(notice: ToneNotice) {
+        _notices.tryEmit(notice)
+    }
+
+    companion object {
+        internal fun deriveStageLabel(toneTitle: String, variant: Tone3000ModelVariant): String {
+            val raw = variant.name.trim()
+            val title = toneTitle.trim()
+            if (raw.isEmpty() || raw.equals(title, ignoreCase = true)) {
+                return variant.sizeLabel
+            }
+            var trimmed = raw
+            if (trimmed.lowercase(Locale.ROOT).startsWith(title.lowercase(Locale.ROOT))) {
+                trimmed = trimmed.drop(title.length).trim { it in " -–—:|/()[]" }
+            }
+            if (trimmed.isEmpty()) return variant.sizeLabel
+            return if (trimmed.length > 22) trimmed.take(21) + "…" else trimmed
+        }
+
+        internal fun formatRenderTelemetry(
+            t: NativeAmpRenderTelemetry,
+            status: NativeAudioStatus,
+            reason: String,
+            mode: String,
+            isPlaying: Boolean,
+        ): String {
+            val cb = max(1L, t.callbackCount)
+            val avgUs = (t.renderTotalNs / cb) / 1000L
+            val maxUs = t.renderMaxNs / 1000L
+            val pullAvgUs = (t.pullTotalNs / cb) / 1000L
+            val pullMaxUs = t.pullMaxNs / 1000L
+            val procMaxUs = t.processMaxNs / 1000L
+            val pedalUs = t.pedalNamMaxNs / 1000L
+            val ampUs = t.ampNamMaxNs / 1000L
+            val cabUs = t.cabIrMaxNs / 1000L
+            val gapMaxUs = t.maxCallbackGapNs / 1000L
+            val sr = if (t.sampleRate > 1000.0) t.sampleRate else 48_000.0
+            val budgetUs = if (t.lastFrames > 0) ((t.lastFrames.toDouble() / sr) * 1_000_000.0).roundToInt() else 0
+            return "why=$reason mode=$mode opt=${if (t.dspOptimized) 1 else 0} play=${if (isPlaying) 1 else 0} " +
+                "perfMode=${if (status.outputLowLatency) "LOW_LATENCY" else "NONE"} " +
+                "sharingMode=in:${if (status.inputSharingExclusive) "EXCL" else "SHARED"},out:${if (status.outputSharingExclusive) "EXCL" else "SHARED"} " +
+                "burstFrames=in:${status.inputBurstFrames},out:${status.outputBurstFrames} " +
+                "sr=${sr.toInt()} cb=${t.callbackCount} frames=${t.minFrames}..${t.maxFrames} budgetUs=$budgetUs " +
+                "renderAvgUs=$avgUs renderMaxUs=$maxUs pullAvgUs=$pullAvgUs pullMaxUs=$pullMaxUs procMaxUs=$procMaxUs " +
+                "stageMaxUs(pedal=$pedalUs,amp=$ampUs,cab=$cabUs) " +
+                "xruns=in:${status.inputXRuns},out:${status.outputXRuns} underruns=${status.ringUnderruns} " +
+                "overruns=${t.overrunCount} near=${t.nearOverrunCount} lateGaps=${t.lateGapCount} maxGapUs=$gapMaxUs " +
+                "pullErr=${t.pullErrorCount}(${t.lastPullStatus}) xfade=${t.xfadeCallbacks} " +
+                "resample=amp:${if (t.ampResampling) 1 else 0},pedal:${if (t.pedalResampling) 1 else 0} irTail=${t.irTailPartitions}"
+        }
+    }
+}

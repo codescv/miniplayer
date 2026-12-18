@@ -16,6 +16,7 @@ import com.miniplayer.app.core.model.MetadataDraft
 import com.miniplayer.app.core.model.MetadataField
 import com.miniplayer.app.core.model.MetadataSaveOutcome
 import com.miniplayer.app.core.model.MountState
+import com.miniplayer.app.core.model.PracticeLoopMode
 import com.miniplayer.app.core.model.PracticeState
 import com.miniplayer.app.core.model.StemMixConfig
 import com.miniplayer.app.core.model.StemType
@@ -38,6 +39,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -1326,7 +1328,7 @@ class DatabaseAndScannerTest {
 
     @Test
     fun `test17 database v4 to v5 migration keeps rows as AUTO_LEGACY and round-trips BeatGrid v2 fields`() = runBlocking {
-        assertEquals(5, MiniPlayerDatabase.DATABASE_VERSION)
+        assertEquals(6, MiniPlayerDatabase.DATABASE_VERSION)
         // v5 CREATE TABLE carries every new column with the agreed defaults.
         val practiceDdl = MiniPlayerDatabase.SCHEMA_STATEMENTS.single { it.contains("CREATE TABLE IF NOT EXISTS track_practice_states") }
         assertTrue(practiceDdl.contains("bpm_precise REAL"))
@@ -1431,5 +1433,82 @@ class DatabaseAndScannerTest {
             repo.savePracticeState(waltz.copy(beatGridSource = source))
             assertEquals(source, repo.getPracticeState(item.itemId).beatGridSource)
         }
+    }
+
+    @Test
+    fun `test18 database v5 to v6 migration adds tone_preset_id and practice_loop_mode idempotently`() = runBlocking {
+        assertEquals(6, MiniPlayerDatabase.DATABASE_VERSION)
+        val practiceDdl = MiniPlayerDatabase.SCHEMA_STATEMENTS.single {
+            it.contains("CREATE TABLE IF NOT EXISTS track_practice_states")
+        }
+        assertTrue(practiceDdl.contains("tone_preset_id TEXT"))
+        assertTrue(practiceDdl.contains("practice_loop_mode TEXT NOT NULL DEFAULT 'OFF'"))
+
+        val v5Cols = setOf("item_id", "bpm", "bpm_precise", "beats_per_bar", "phrase_offset_bars", "beat_grid_source", "updated_at")
+        val upgrade = PracticeStateV6Schema.missingColumnStatements(v5Cols)
+        assertEquals(2, upgrade.size)
+        assertTrue(PracticeStateV6Schema.missingColumnStatements(v5Cols + PracticeStateV6Schema.COLUMN_DDL.keys).isEmpty())
+        assertEquals(
+            listOf("ALTER TABLE track_practice_states ADD COLUMN practice_loop_mode TEXT NOT NULL DEFAULT 'OFF'"),
+            PracticeStateV6Schema.missingColumnStatements(v5Cols + setOf("tone_preset_id")),
+        )
+
+        // 1. Real sqlite3: v5 table with existing rows -> v6 ALTERs -> existing rows untouched with OFF default & NULL preset.
+        val sqliteBin = File("/usr/bin/sqlite3")
+        if (sqliteBin.canExecute()) {
+            val sql = buildString {
+                appendLine(
+                    "CREATE TABLE track_practice_states (item_id INTEGER PRIMARY KEY, bpm INTEGER NOT NULL DEFAULT 120, " +
+                        "bpm_precise REAL, beats_per_bar INTEGER NOT NULL DEFAULT 4, phrase_offset_bars INTEGER NOT NULL DEFAULT 0, " +
+                        "beat_grid_source INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);",
+                )
+                appendLine("INSERT INTO track_practice_states (item_id, bpm, bpm_precise, updated_at) VALUES (1, 165, 165.0, 100);")
+                for (stmt in upgrade) appendLine("$stmt;")
+                appendLine(
+                    "INSERT INTO track_practice_states (item_id, bpm, tone_preset_id, practice_loop_mode, updated_at) " +
+                        "VALUES (2, 120, 'A1000013-4E41-4D00-8001-000000000013', 'SECTION', 200);",
+                )
+                appendLine("SELECT 'V5ROW', item_id, bpm, ifnull(tone_preset_id, 'NULL'), practice_loop_mode FROM track_practice_states WHERE item_id = 1;")
+                appendLine("SELECT 'V6ROW', item_id, bpm, ifnull(tone_preset_id, 'NULL'), practice_loop_mode FROM track_practice_states WHERE item_id = 2;")
+            }
+            val proc = ProcessBuilder(sqliteBin.absolutePath, ":memory:").redirectErrorStream(true).start()
+            proc.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(sql) }
+            val out = proc.inputStream.bufferedReader(Charsets.UTF_8).readText().trim()
+            assertEquals("SQLite v5->v6 migration failed: $out", 0, proc.waitFor())
+            assertTrue("Expected migrated v5 row defaults, got: $out", out.contains("V5ROW|1|165|NULL|OFF"))
+            assertTrue("Expected v6 row values, got: $out", out.contains("V6ROW|2|120|A1000013-4E41-4D00-8001-000000000013|SECTION"))
+        }
+
+        // 2. Repository round-trip for tonePresetId & practiceLoopMode
+        val backend = InMemoryMediaStoreBackend()
+        val repo = MediaRepository(backend = backend, ioDispatcher = Dispatchers.Unconfined)
+        val ds = FakeSafTreeDataSource()
+        val scanner = SafFolderScanner(repository = repo, dataSource = ds, ioDispatcher = Dispatchers.Unconfined)
+        val treeUri = "content://${FakeSafTreeDataSource.AUTHORITY}/tree/primary%3AMusic"
+        ds.childrenByDirDocId["primary:Music"] = mutableListOf(
+            SafChildEntry("primary:Music/GuitarSong.flac", "", "GuitarSong.flac", "audio/flac", 4_000_000L, 123L),
+        )
+        ds.probesByUri["primary:Music/GuitarSong.flac"] = ExtractedMediaProbe(durationMs = 180_000L, rawTitle = "GuitarSong")
+        scanner.addSafRootFromGrant(SafGrantInfo(treeUri, FakeSafTreeDataSource.AUTHORITY, "primary:Music", "Music", isWritable = true))
+        val item = repo.allMediaItems.value.single()
+
+        val saved = PracticeState(
+            itemId = item.itemId,
+            tonePresetId = "A1000014-4E41-4D00-8001-000000000014",
+            practiceLoopMode = PracticeLoopMode.SECTION,
+        )
+        repo.savePracticeState(saved)
+        val loaded = repo.getPracticeState(item.itemId)
+        assertEquals("A1000014-4E41-4D00-8001-000000000014", loaded.tonePresetId)
+        assertEquals(PracticeLoopMode.SECTION, loaded.practiceLoopMode)
+
+        // Blank tonePresetId normalizes to null; unknown loop mode falls back to OFF
+        val decodedFallback = PracticeStateV6Schema.decodeToneFields(
+            state = loaded,
+            rawTonePresetId = "   ",
+            rawPracticeLoopMode = "INVALID",
+        )
+        assertNull(decodedFallback.tonePresetId)
+        assertEquals(PracticeLoopMode.OFF, decodedFallback.practiceLoopMode)
     }
 }

@@ -1,0 +1,869 @@
+// Host-side C++20 unit tests for the MiniPlayer Android Amp DSP core.
+//
+// Build & run from the repository root:
+//   /usr/bin/g++ -std=c++20 -O2 -Wall -Wextra -pthread
+//       app/src/main/cpp/tests/amp_dsp_host_test.cc
+//       app/src/main/cpp/NamModelEngine.cc app/src/main/cpp/AmpSignalChain.cc
+//       -o /tmp/amp_dsp_host_test
+//   /tmp/amp_dsp_host_test [path/to/assets/tone]
+//
+// Exercises the exact NamModelEngine.cc / AmpSignalChain.cc /
+// StereoSpscRingBuffer.h sources compiled into libminiplayer_amp.so.
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <complex>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../AmpSignalChain.h"
+#include "../NamModelEngine.h"
+#include "../StereoSpscRingBuffer.h"
+
+namespace fs = std::filesystem;
+using namespace miniplayer::amp;
+
+// MARK: - Minimal test harness
+
+namespace {
+
+int gChecks = 0;
+int gFailures = 0;
+int gTests = 0;
+int gTestFailures = 0;
+std::string gCurrentTest;
+
+#define CHECK(cond)                                                            \
+  do {                                                                         \
+    ++gChecks;                                                                 \
+    if (!(cond)) {                                                             \
+      ++gFailures;                                                             \
+      std::printf("    FAIL [%s] %s:%d: %s\n", gCurrentTest.c_str(), __FILE__, \
+                  __LINE__, #cond);                                            \
+    }                                                                          \
+  } while (0)
+
+#define CHECK_MSG(cond, ...)                                          \
+  do {                                                                \
+    ++gChecks;                                                        \
+    if (!(cond)) {                                                    \
+      ++gFailures;                                                    \
+      std::printf("    FAIL [%s] %s:%d: %s -- ", gCurrentTest.c_str(), \
+                  __FILE__, __LINE__, #cond);                         \
+      std::printf(__VA_ARGS__);                                       \
+      std::printf("\n");                                              \
+    }                                                                 \
+  } while (0)
+
+void runTest(const char* name, const std::function<void()>& fn) {
+  gCurrentTest = name;
+  const int before = gFailures;
+  const auto t0 = std::chrono::steady_clock::now();
+  fn();
+  const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+  ++gTests;
+  const bool ok = gFailures == before;
+  if (!ok) ++gTestFailures;
+  std::printf("[%s] %s (%.0f ms)\n", ok ? "PASS" : "FAIL", name, ms);
+}
+
+fs::path gAssetRoot;
+
+std::vector<uint8_t> readBytes(const fs::path& p) {
+  std::ifstream ifs(p, std::ios::binary);
+  return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)),
+                              std::istreambuf_iterator<char>());
+}
+
+std::vector<fs::path> listFiles(const fs::path& dir, const std::string& ext) {
+  std::vector<fs::path> out;
+  if (!fs::exists(dir)) return out;
+  for (const auto& e : fs::directory_iterator(dir)) {
+    if (e.is_regular_file() && e.path().extension() == ext) out.push_back(e.path());
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+bool allFinite(const std::vector<float>& v) {
+  return std::all_of(v.begin(), v.end(), [](float x) { return std::isfinite(x); });
+}
+
+float peakAbs(const std::vector<float>& v) {
+  float p = 0.0f;
+  for (float x : v) p = std::max(p, std::fabs(x));
+  return p;
+}
+
+std::vector<float> sineMix(int n, double sr, std::initializer_list<std::pair<double, double>> parts) {
+  std::vector<float> out(static_cast<size_t>(n), 0.0f);
+  for (int i = 0; i < n; ++i) {
+    double s = 0.0;
+    for (const auto& [amp, hz] : parts) s += amp * std::sin(2.0 * M_PI * hz * i / sr);
+    out[i] = static_cast<float>(s);
+  }
+  return out;
+}
+
+/// Renders mono input through `chain` in fixed blocks (stereo out).
+void renderBlocks(AmpSignalChain& chain, const std::vector<float>* inL, int total,
+                  int block, std::vector<float>& outL, std::vector<float>& outR) {
+  outL.assign(static_cast<size_t>(total), 0.0f);
+  outR.assign(static_cast<size_t>(total), 0.0f);
+  for (int off = 0; off < total; off += block) {
+    const int n = std::min(block, total - off);
+    chain.processStereo(inL ? inL->data() + off : nullptr, nullptr, outL.data() + off,
+                        outR.data() + off, n);
+  }
+}
+
+AmpChainParams cleanBypassParams() {
+  AmpChainParams p;
+  p.monitorEnabled = true;
+  p.gateEnabled = false;
+  p.driveEnabled = false;
+  p.ampEnabled = false;
+  p.cabEnabled = false;
+  p.eqEnabled = false;
+  p.compEnabled = false;
+  p.spaceEnabled = false;
+  return p;
+}
+
+// The original iOS non-Apple portable complex radix-2 FFT, kept verbatim as an
+// independent oracle for the new precomputed-twiddle real FFT.
+void iosRadix2FftOracle(std::vector<float>& re, std::vector<float>& im, bool inverse) {
+  const int n = static_cast<int>(re.size());
+  constexpr float kTwoPi = 6.28318530717958647692f;
+  for (int i = 1, j = 0; i < n; ++i) {
+    int bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      std::swap(re[i], re[j]);
+      std::swap(im[i], im[j]);
+    }
+  }
+  for (int len = 2; len <= n; len <<= 1) {
+    const float ang = (inverse ? kTwoPi : -kTwoPi) / static_cast<float>(len);
+    const float wlenRe = std::cos(ang);
+    const float wlenIm = std::sin(ang);
+    for (int i = 0; i < n; i += len) {
+      float wRe = 1.0f, wIm = 0.0f;
+      const int half = len >> 1;
+      for (int j = 0; j < half; ++j) {
+        const float uRe = re[i + j];
+        const float uIm = im[i + j];
+        const float vRe = re[i + j + half] * wRe - im[i + j + half] * wIm;
+        const float vIm = re[i + j + half] * wIm + im[i + j + half] * wRe;
+        re[i + j] = uRe + vRe;
+        im[i + j] = uIm + vIm;
+        re[i + j + half] = uRe - vRe;
+        im[i + j + half] = uIm - vIm;
+        const float nextRe = wRe * wlenRe - wIm * wlenIm;
+        wIm = wRe * wlenIm + wIm * wlenRe;
+        wRe = nextRe;
+      }
+    }
+  }
+  if (inverse) {
+    for (int i = 0; i < n; ++i) {
+      re[i] /= static_cast<float>(n);
+      im[i] /= static_cast<float>(n);
+    }
+  }
+}
+
+std::vector<double> directConvolution(const std::vector<float>& x, const std::vector<float>& h) {
+  std::vector<double> y(x.size(), 0.0);
+  for (size_t n = 0; n < x.size(); ++n) {
+    double acc = 0.0;
+    const size_t kMax = std::min(h.size(), n + 1);
+    for (size_t k = 0; k < kMax; ++k) acc += static_cast<double>(h[k]) * x[n - k];
+    y[n] = acc;
+  }
+  return y;
+}
+
+AuditionSource diSourceForFile(const std::string& stem) {
+  if (stem == "di_jrock") return AuditionSource::BuiltInJRock;
+  if (stem == "di_lead") return AuditionSource::BuiltInLead;
+  if (stem == "di_blues") return AuditionSource::BuiltInBlues;
+  return AuditionSource::BuiltInClean;
+}
+
+// MARK: - 1. FFT convolver exactness
+
+void testRealFftMatchesNaiveDftAndIosOracle() {
+  std::mt19937 rng(1234);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (int trial = 0; trial < 8; ++trial) {
+    std::vector<float> x(512);
+    for (auto& v : x) v = dist(rng);
+    std::vector<float> re(256), im(256);
+    detail::realFft512Forward(x.data(), re.data(), im.data());
+
+    // Naive double DFT.
+    double maxErr = 0.0;
+    for (int k = 0; k <= 256; ++k) {
+      std::complex<double> acc(0.0, 0.0);
+      for (int n = 0; n < 512; ++n) {
+        acc += static_cast<double>(x[n]) * std::polar(1.0, -2.0 * M_PI * k * n / 512.0);
+      }
+      std::complex<double> got;
+      if (k == 0) got = {re[0], 0.0};
+      else if (k == 256) got = {im[0], 0.0};
+      else got = {re[k], im[k]};
+      maxErr = std::max(maxErr, std::abs(got - acc));
+    }
+    CHECK_MSG(maxErr < 2e-4, "naive DFT maxErr=%g", maxErr);
+
+    // iOS portable complex radix-2 oracle.
+    std::vector<float> oRe(x.begin(), x.end()), oIm(512, 0.0f);
+    iosRadix2FftOracle(oRe, oIm, false);
+    double oracleErr = std::max(std::fabs(re[0] - oRe[0]), std::fabs(im[0] - oRe[256]));
+    for (int k = 1; k < 256; ++k) {
+      oracleErr = std::max(oracleErr, static_cast<double>(std::fabs(re[k] - oRe[k])));
+      oracleErr = std::max(oracleErr, static_cast<double>(std::fabs(im[k] - oIm[k])));
+    }
+    CHECK_MSG(oracleErr < 2e-4, "iOS oracle maxErr=%g", oracleErr);
+
+    // Round trip: inverse(forward(x)) == 512 * x.
+    std::vector<float> back(512);
+    detail::realFft512Inverse(re.data(), im.data(), back.data());
+    double rtErr = 0.0;
+    for (int n = 0; n < 512; ++n) rtErr = std::max(rtErr, std::fabs(back[n] / 512.0 - x[n]));
+    CHECK_MSG(rtErr < 1e-5, "round-trip maxErr=%g", rtErr);
+  }
+}
+
+void testConvolverDeltaMatchesImpulseAcrossHeadAndTail() {
+  const int irLen = 1600;
+  std::vector<float> ir(irLen);
+  for (int i = 0; i < irLen; ++i) ir[i] = std::exp(-i / 420.0f) * std::sin(i * 0.13f + 0.4f);
+  const int n = 2048;
+  std::vector<float> in(n, 0.0f), out(n, 0.0f);
+  in[0] = 1.0f;
+  IrCabinetConvolver conv;
+  CHECK(conv.loadImpulse(ir));
+  CHECK(conv.tailPartitionCount() == (irLen - 256 + 255) / 256);
+  conv.process(in.data(), out.data(), n);
+  float headErr = 0, tailErr = 0, postErr = 0;
+  for (int i = 0; i < 256; ++i) headErr = std::max(headErr, std::fabs(out[i] - ir[i]));
+  for (int i = 256; i < irLen; ++i) tailErr = std::max(tailErr, std::fabs(out[i] - ir[i]));
+  for (int i = irLen; i < n; ++i) postErr = std::max(postErr, std::fabs(out[i]));
+  CHECK_MSG(headErr < 1e-5f, "headErr=%g", headErr);
+  CHECK_MSG(tailErr < 1e-4f, "tailErr=%g", tailErr);
+  CHECK_MSG(postErr < 1e-5f, "postTailErr=%g", postErr);
+}
+
+void testConvolverRandomIrAllBlockSizesMatchesDirectConvolution() {
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (const int irLen : {3333, IrCabinetConvolver::kHeadSize +
+                                    IrCabinetConvolver::kMaxPartitions *
+                                        IrCabinetConvolver::kBlockSize}) {
+    std::vector<float> ir(static_cast<size_t>(irLen));
+    double l2 = 0.0;
+    for (auto& v : ir) {
+      v = dist(rng);
+      l2 += static_cast<double>(v) * v;
+    }
+    for (auto& v : ir) v = static_cast<float>(v / std::sqrt(l2));  // unit-energy IR
+    const int n = irLen + 4000;
+    std::vector<float> x(static_cast<size_t>(n));
+    for (auto& v : x) v = 0.5f * dist(rng);
+    const std::vector<double> ref = directConvolution(x, ir);
+
+    for (const int block : {1, 64, 100, 256, 480, 1024}) {
+      if (irLen > 4000 && block != 1 && block != 480) continue;  // keep runtime bounded
+      IrCabinetConvolver conv;
+      CHECK(conv.loadImpulse(ir));
+      std::vector<float> y(static_cast<size_t>(n), 0.0f);
+      for (int off = 0; off < n; off += block) {
+        const int len = std::min(block, n - off);
+        conv.process(x.data() + off, y.data() + off, len);
+      }
+      double maxErr = 0.0;
+      for (int i = 0; i < n; ++i) maxErr = std::max(maxErr, std::fabs(y[i] - ref[i]));
+      CHECK_MSG(maxErr < 1e-4, "irLen=%d block=%d maxAbsErr=%g", irLen, block, maxErr);
+      std::printf("    irLen=%d block=%4d maxAbsErr=%.3g\n", irLen, block, maxErr);
+    }
+  }
+}
+
+// MARK: - 2. All bundled TonePack assets
+
+void testAllBundledNamModelsLoadAndRun() {
+  const auto files = listFiles(gAssetRoot / "nam", ".nam");
+  CHECK_MSG(files.size() == 64, "found %zu .nam files", files.size());
+  int amps = 0, pedals = 0, fullRigs = 0;
+  const std::vector<float> in = sineMix(256, 48000.0, {{0.2, 110.0}, {0.05, 440.0}});
+  AmpSignalChain chain(48000.0, 256);
+  for (const auto& f : files) {
+    const std::string stem = f.stem().string();
+    const bool isPedal = stem.rfind("pedal_", 0) == 0;
+    if (isPedal) ++pedals;
+    else if (stem.rfind("fullrig_", 0) == 0) ++fullRigs;
+    else ++amps;
+
+    const std::vector<uint8_t> bytes = readBytes(f);
+    std::string err;
+    auto model = NamModel::loadFromJsonBytes(bytes.data(), bytes.size(), 256, &err);
+    CHECK_MSG(model != nullptr, "%s: %s", stem.c_str(), err.c_str());
+    if (!model) continue;
+    const NamMetadata& m = model->metadata();
+    CHECK_MSG(m.architecture == "SlimmableContainer", "%s arch=%s", stem.c_str(),
+              m.architecture.c_str());
+    CHECK_MSG(m.isSlimmable, "%s not slimmable", stem.c_str());
+    CHECK_MSG(m.weightCount > 0, "%s weightCount=%d", stem.c_str(), m.weightCount);
+    std::vector<float> out(256, 0.0f);
+    model->process(in.data(), out.data(), 256);
+    CHECK_MSG(allFinite(out), "%s non-finite full-quality output", stem.c_str());
+    model->setSlimRatio(0.25f);
+    model->process(in.data(), out.data(), 256);
+    CHECK_MSG(allFinite(out), "%s non-finite slim(0.25) output", stem.c_str());
+
+    // Chain loaders: file path AND in-memory UTF-8 bytes.
+    NamMetadata fm, bm;
+    std::string fe, be;
+    const bool fileOk = isPedal ? chain.loadPedalNamFile(f.string(), &fm, &fe)
+                                : chain.loadAmpNamFile(f.string(), &fm, &fe);
+    const bool bytesOk =
+        isPedal ? chain.loadPedalNamJsonBytes(bytes.data(), bytes.size(), &bm, &be, -1.5f)
+                : chain.loadAmpNamJsonBytes(bytes.data(), bytes.size(), &bm, &be, -1.5f);
+    CHECK_MSG(fileOk, "%s file load: %s", stem.c_str(), fe.c_str());
+    CHECK_MSG(bytesOk, "%s bytes load: %s", stem.c_str(), be.c_str());
+    CHECK(fm.weightCount == bm.weightCount && fm.architecture == bm.architecture);
+    chain.collectGarbage();
+  }
+  CHECK_MSG(amps == 44 && fullRigs == 4 && pedals == 16, "amps=%d fullRigs=%d pedals=%d",
+            amps, fullRigs, pedals);
+}
+
+void testAllBundledIrsLoadFromFileAndBytes() {
+  const auto files = listFiles(gAssetRoot / "ir", ".wav");
+  CHECK_MSG(files.size() == 12, "found %zu IR files", files.size());
+  AmpSignalChain chain(48000.0, 256);
+  for (const auto& f : files) {
+    const std::string stem = f.stem().string();
+    std::string e1, e2;
+    CHECK_MSG(chain.loadCabIrFile(f.string(), &e1), "%s file: %s", stem.c_str(), e1.c_str());
+    const auto bytes = readBytes(f);
+    CHECK_MSG(chain.loadCabIrWavBytes(bytes.data(), bytes.size(), &e2), "%s bytes: %s",
+              stem.c_str(), e2.c_str());
+    for (const double hostSr : {48000.0, 44100.0, 96000.0}) {
+      IrCabinetConvolver conv;
+      std::string e3;
+      CHECK_MSG(conv.loadWavBytes(bytes.data(), bytes.size(), hostSr, &e3), "%s @%g: %s",
+                stem.c_str(), hostSr, e3.c_str());
+      CHECK(conv.lengthSamples() > IrCabinetConvolver::kHeadSize);
+      std::vector<float> delta(16384, 0.0f), out(16384, 0.0f);
+      delta[0] = 1.0f;
+      conv.process(delta.data(), out.data(), 16384);
+      double l2 = 0.0;
+      for (float v : out) l2 += static_cast<double>(v) * v;
+      l2 = std::sqrt(l2);
+      CHECK(allFinite(out));
+      // -10 dB L2 normalization applied to every WAV IR.
+      CHECK_MSG(std::fabs(l2 - 0.31622777) < 0.31622777 * 0.02, "%s @%g L2=%g", stem.c_str(),
+                hostSr, l2);
+    }
+    chain.collectGarbage();
+  }
+  std::string err;
+  const std::vector<uint8_t> junk = {'R', 'I', 'F', 'F', 0, 0, 0, 0};
+  CHECK(!chain.loadCabIrWavBytes(junk.data(), junk.size(), &err) && !err.empty());
+}
+
+void testAllBundledDiLoopsLoadAndAudition() {
+  const auto files = listFiles(gAssetRoot / "di", ".wav");
+  CHECK_MSG(files.size() == 4, "found %zu DI files", files.size());
+  for (const auto& f : files) {
+    const std::string stem = f.stem().string();
+    const AuditionSource src = diSourceForFile(stem);
+    for (const bool viaBytes : {false, true}) {
+      AmpSignalChain chain(48000.0, 256);
+      std::string err;
+      bool ok;
+      if (viaBytes) {
+        const auto bytes = readBytes(f);
+        ok = chain.loadAuditionSampleWavBytes(src, bytes.data(), bytes.size(), &err);
+      } else {
+        ok = chain.loadAuditionSampleFile(src, f.string(), &err);
+      }
+      CHECK_MSG(ok, "%s (%s): %s", stem.c_str(), viaBytes ? "bytes" : "file", err.c_str());
+      AmpChainParams p;
+      p.monitorEnabled = false;  // offline DI audition: no live input at all
+      p.auditionSource = src;
+      chain.updateParams(p);
+      std::vector<float> l, r;
+      renderBlocks(chain, nullptr, 48000, 192, l, r);
+      CHECK(allFinite(l) && allFinite(r));
+      CHECK_MSG(peakAbs(l) > 0.01f, "%s audition peak=%g", stem.c_str(), peakAbs(l));
+      CHECK(peakAbs(l) <= 1.05f);
+    }
+  }
+  AmpSignalChain chain(48000.0, 256);
+  std::string err;
+  const auto bytes = readBytes(files.empty() ? fs::path() : files[0]);
+  CHECK(!chain.loadAuditionSampleWavBytes(AuditionSource::LiveInput, bytes.data(), bytes.size(),
+                                          &err));
+}
+
+// MARK: - 3. Full chain presets & 5 drive modes
+
+struct PresetCase {
+  const char* name;
+  const char* pedal;
+  const char* amp;
+  const char* ir;
+  std::function<void(AmpChainParams&)> apply;
+};
+
+void testFullChainPresetsProduceFiniteLimitedStereo() {
+  const std::vector<PresetCase> cases = {
+      {"Mayer Solo", "pedal_klon_bb_stack", "amp_dumble_bluesy", "ir_fender_66_deluxe_c12na",
+       [](AmpChainParams& p) {
+         p.gateThresholdDb = -60; p.gateReleaseMs = 130;
+         p.driveEnabled = true; p.driveMode = DriveMode::PedalNam; p.driveTone = 0.52f;
+         p.pedalNamMix = 0.85f; p.pedalNamTone = 0.52f;
+         p.ampInputTrimDb = 1.0f; p.ampOutputDb = -2.5f;
+         p.cabHpfHz = 75; p.cabLpfHz = 8000;
+         p.eqBassDb = 0.5f; p.eqMidDb = 1.8f; p.eqTrebleDb = 0.5f; p.eqPresenceDb = 0.6f;
+         p.compEnabled = true; p.compThresholdDb = -19; p.compRatio = 2.3f;
+         p.delayEnabled = true; p.delayPingPong = false; p.delayTimeMs = 340; p.delayFeedback = 0.22f;
+         p.delayToneHz = 3200; p.delayMix = 0.13f;
+         p.reverbDecay = 0.62f; p.reverbDamping = 0.5f; p.reverbMix = 0.22f;
+       }},
+      {"J-Rock Rhythm", "pedal_bd2_edge", "amp_jcm900_crunch", "ir_marsh_4x12_greenback",
+       [](AmpChainParams& p) {
+         p.gateThresholdDb = -50; p.gateReleaseMs = 80;
+         p.driveEnabled = true; p.driveMode = DriveMode::PedalNam; p.driveLevelDb = 1.0f;
+         p.pedalNamMix = 1.0f; p.pedalNamTone = 0.55f;
+         p.ampInputTrimDb = 0.5f; p.ampOutputDb = 2.0f;
+         p.cabHpfHz = 100; p.cabLpfHz = 8200;
+         p.eqBassDb = -0.5f; p.eqMidDb = 2.0f; p.eqTrebleDb = 1.0f; p.eqPresenceDb = 1.5f;
+         p.delayEnabled = false; p.reverbDecay = 0.4f; p.reverbDamping = 0.54f; p.reverbMix = 0.12f;
+       }},
+      {"J-Rock Solo", "pedal_rat_solo", "amp_jcm900_lead", "ir_marsh_4x12_greenback",
+       [](AmpChainParams& p) {
+         p.gateThresholdDb = -56; p.gateReleaseMs = 120;
+         p.driveEnabled = true; p.driveMode = DriveMode::PedalNam; p.driveLevelDb = 1.0f;
+         p.pedalNamInputDb = 0.5f; p.pedalNamMix = 1.0f; p.pedalNamTone = 0.48f;
+         p.ampInputTrimDb = 0.5f; p.ampOutputDb = 3.0f;
+         p.cabHpfHz = 85; p.cabLpfHz = 7000; p.eqMidDb = 3.0f; p.eqPresenceDb = 0.5f;
+         p.delayEnabled = true; p.delayPingPong = false; p.delayTimeMs = 320; p.delayFeedback = 0.22f;
+         p.delayToneHz = 3200; p.delayMix = 0.15f;
+         p.reverbDecay = 0.56f; p.reverbDamping = 0.54f; p.reverbMix = 0.2f;
+       }},
+  };
+  const int total = 24000;
+  const std::vector<float> in = sineMix(total, 48000.0, {{0.12, 220.0}, {0.05, 330.0}});
+  for (const auto& c : cases) {
+    AmpSignalChain chain(48000.0, 256);
+    std::string e1, e2, e3;
+    CHECK_MSG(chain.loadPedalNamFile((gAssetRoot / "nam" / (std::string(c.pedal) + ".nam")).string(),
+                                     nullptr, &e1), "%s pedal: %s", c.name, e1.c_str());
+    CHECK_MSG(chain.loadAmpNamFile((gAssetRoot / "nam" / (std::string(c.amp) + ".nam")).string(),
+                                   nullptr, &e2), "%s amp: %s", c.name, e2.c_str());
+    CHECK_MSG(chain.loadCabIrFile((gAssetRoot / "ir" / (std::string(c.ir) + ".wav")).string(), &e3),
+              "%s ir: %s", c.name, e3.c_str());
+    AmpChainParams p;
+    p.monitorEnabled = true;
+    c.apply(p);
+    chain.updateParams(p);
+    std::vector<float> l, r;
+    renderBlocks(chain, &in, total, 64, l, r);
+    const float pk = std::max(peakAbs(l), peakAbs(r));
+    CHECK(allFinite(l) && allFinite(r));
+    CHECK_MSG(pk > 0.01f, "%s peak=%g", c.name, pk);
+    CHECK_MSG(pk <= 1.05f, "%s peak=%g", c.name, pk);
+    const auto tel = chain.drainRenderTelemetry();
+    CHECK(tel.ampLoaded && tel.pedalLoaded && tel.cabLoaded && tel.irTailPartitions > 0);
+    std::printf("    %-14s peak=%.3f\n", c.name, pk);
+  }
+}
+
+void testAllFiveDriveModesFiniteAndDistinct() {
+  const int total = 9600;
+  const std::vector<float> in = sineMix(total, 48000.0, {{0.25, 196.0}, {0.08, 587.0}});
+  const std::vector<std::pair<DriveMode, const char*>> modes = {
+      {DriveMode::BuiltInTS808, "TS808"}, {DriveMode::BuiltInBD2, "BD2"},
+      {DriveMode::BuiltInRAT, "RAT"}, {DriveMode::BuiltInCleanBoost, "CleanBoost"},
+      {DriveMode::PedalNam, "PedalNam"}};
+  std::vector<std::vector<float>> outs;
+  for (const auto& [mode, name] : modes) {
+    AmpSignalChain chain(48000.0, 256);
+    if (mode == DriveMode::PedalNam) {
+      std::string err;
+      CHECK_MSG(chain.loadPedalNamFile((gAssetRoot / "nam" / "pedal_ts9_hot.nam").string(),
+                                       nullptr, &err), "pedal: %s", err.c_str());
+    }
+    AmpChainParams p = cleanBypassParams();
+    p.driveEnabled = true;
+    p.driveMode = mode;
+    p.driveAmount = 0.7f;
+    p.driveTone = 0.5f;
+    p.pedalNamTone = 0.65f;
+    p.pedalNamMix = 0.9f;
+    chain.updateParams(p);
+    std::vector<float> l, r;
+    renderBlocks(chain, &in, total, 64, l, r);
+    CHECK_MSG(allFinite(l), "%s non-finite", name);
+    CHECK_MSG(peakAbs(l) > 0.01f, "%s peak=%g", name, peakAbs(l));
+    outs.push_back(l);
+  }
+  for (size_t a = 0; a < outs.size(); ++a) {
+    for (size_t b = a + 1; b < outs.size(); ++b) {
+      double diff = 0.0, ref = 0.0;
+      for (int i = total / 2; i < total; ++i) {
+        diff += std::pow(outs[a][i] - outs[b][i], 2.0);
+        ref += std::pow(outs[a][i], 2.0);
+      }
+      const double rel = std::sqrt(diff / std::max(ref, 1e-12));
+      CHECK_MSG(rel > 0.02, "%s vs %s too similar (rel=%g)", modes[a].second, modes[b].second,
+                rel);
+    }
+  }
+}
+
+void testSectionPanLevelAndTunerMute() {
+  const int total = 9600;
+  const std::vector<float> in = sineMix(total, 48000.0, {{0.2, 330.0}});
+  AmpSignalChain chain(48000.0, 256);
+  AmpChainParams p = cleanBypassParams();
+  p.sectionPan = -1.0f;
+  chain.updateParams(p);
+  std::vector<float> l, r;
+  renderBlocks(chain, &in, total, 64, l, r);
+  float pl = 0, pr = 0;
+  for (int i = total / 2; i < total; ++i) {
+    pl = std::max(pl, std::fabs(l[i]));
+    pr = std::max(pr, std::fabs(r[i]));
+  }
+  CHECK_MSG(pl > 0.2f && pr < 1e-3f, "hard-left pan L=%g R=%g", pl, pr);
+  p.sectionPan = 0.0f;
+  p.sectionLevelOffsetDb = -6.0f;
+  chain.updateParams(p);
+  renderBlocks(chain, &in, total, 64, l, r);
+  float pk = 0;
+  for (int i = total / 2; i < total; ++i) pk = std::max(pk, std::fabs(l[i]));
+  CHECK_MSG(std::fabs(pk - 0.2f * 0.501187f) < 0.01f, "-6 dB section trim peak=%g", pk);
+}
+
+// MARK: - 4. HotSwapSlot crossfade & GC
+
+void testHotSwapRapidSwapsStayFiniteAndReclaim() {
+  const auto namDir = gAssetRoot / "nam";
+  const std::vector<std::string> amps = {"amp_ac30_crunch", "amp_plexi_hot", "amp_twin_vib",
+                                         "fullrig_mayer_trio_3in1", "amp_evh5153_red"};
+  const std::vector<std::string> irs = {"ir_mesa_os_v30", "ir_roland_jc120",
+                                        "ir_vox_64_ac30_blue"};
+  const std::vector<std::string> pedals = {"pedal_ts9_mid", "pedal_fuzz_ge"};
+  std::vector<std::vector<uint8_t>> ampBytes;
+  for (const auto& a : amps) ampBytes.push_back(readBytes(namDir / (a + ".nam")));
+
+  AmpSignalChain chain(48000.0, 256);
+  AmpChainParams p;
+  p.monitorEnabled = true;
+  p.driveEnabled = true;
+  p.driveMode = DriveMode::PedalNam;
+  chain.updateParams(p);
+  const int blocks = 400, block = 64;
+  const std::vector<float> in = sineMix(blocks * block, 48000.0, {{0.15, 147.0}, {0.05, 440.0}});
+  std::vector<float> l(block), r(block), all;
+  all.reserve(static_cast<size_t>(blocks * block));
+  int swaps = 0;
+  uint32_t xfadeCallbacks = 0;
+  for (int b = 0; b < blocks; ++b) {
+    if (b % 9 == 0) {
+      const auto& bytes = ampBytes[static_cast<size_t>(swaps) % ampBytes.size()];
+      CHECK(chain.loadAmpNamJsonBytes(bytes.data(), bytes.size(), nullptr, nullptr,
+                                      (swaps % 2) ? 1.5f : -1.5f));
+      ++swaps;
+    }
+    if (b % 14 == 0) {
+      CHECK(chain.loadCabIrFile((gAssetRoot / "ir" / (irs[(b / 14) % irs.size()] + ".wav")).string()));
+    }
+    if (b % 23 == 0) {
+      CHECK(chain.loadPedalNamFile((namDir / (pedals[(b / 23) % pedals.size()] + ".nam")).string()));
+    }
+    if (b == 200) chain.clearAmpNam();  // fall back to analytical amp mid-stream
+    if (b % 31 == 0) chain.collectGarbage();
+    chain.processStereo(in.data() + b * block, nullptr, l.data(), r.data(), block);
+    all.insert(all.end(), l.begin(), l.end());
+    if (b % 50 == 49) xfadeCallbacks += chain.drainRenderTelemetry().xfadeCallbacks;
+  }
+  xfadeCallbacks += chain.drainRenderTelemetry().xfadeCallbacks;
+  chain.collectGarbage();
+  CHECK(allFinite(all));
+  CHECK_MSG(peakAbs(all) <= 1.05f, "peak=%g", peakAbs(all));
+  float maxStep = 0.0f;
+  for (size_t i = 1; i < all.size(); ++i) maxStep = std::max(maxStep, std::fabs(all[i] - all[i - 1]));
+  CHECK_MSG(maxStep < 0.9f, "discontinuity maxStep=%g", maxStep);
+  CHECK_MSG(xfadeCallbacks > 0, "no crossfade callbacks recorded");
+
+  // 40 swaps without GC overflow the 32-slot retire ring; must stay safe.
+  for (int i = 0; i < 40; ++i) {
+    CHECK(chain.loadCabIrFile((gAssetRoot / "ir" / (irs[i % irs.size()] + ".wav")).string()));
+    chain.processStereo(in.data(), nullptr, l.data(), r.data(), block);
+    chain.processStereo(in.data(), nullptr, l.data(), r.data(), block);
+  }
+  chain.collectGarbage();
+  CHECK(allFinite(l));
+  std::printf("    swaps=%d xfadeCallbacks=%u maxStep=%.3f\n", swaps, xfadeCallbacks, maxStep);
+}
+
+void testSampleRateAdaptedNamAndPrepare() {
+  const auto namPath = (gAssetRoot / "nam" / "amp_jcm800_crunch.nam").string();
+  for (const double sr : {44100.0, 96000.0}) {
+    AmpSignalChain chain(sr, 1024);
+    CHECK(chain.loadAmpNamFile(namPath));
+    AmpChainParams p = cleanBypassParams();
+    p.ampEnabled = true;
+    chain.updateParams(p);
+    const std::vector<float> in = sineMix(static_cast<int>(sr / 2), sr, {{0.2, 220.0}});
+    std::vector<float> l, r;
+    renderBlocks(chain, &in, static_cast<int>(in.size()), 100, l, r);
+    CHECK(allFinite(l));
+    CHECK(peakAbs(l) > 0.01f);
+    CHECK(chain.peekRenderTelemetry().ampResampling);
+  }
+  // Recorded DI survives prepare() at a new rate.
+  AmpSignalChain chain(48000.0, 256);
+  AmpChainParams p = cleanBypassParams();
+  p.recordDI = true;
+  chain.updateParams(p);
+  const std::vector<float> in = sineMix(48000, 48000.0, {{0.3, 220.0}});
+  std::vector<float> l, r;
+  renderBlocks(chain, &in, 48000, 256, l, r);
+  const float secs = chain.readMeters().recordedDISeconds;
+  CHECK_MSG(std::fabs(secs - 1.0f) < 0.01f, "recorded=%g", secs);
+  chain.prepare(44100.0, 1024);
+  CHECK(std::fabs(chain.readMeters().recordedDISeconds - 1.0f) < 0.01f);
+  chain.clearRecordedDI();
+  CHECK(chain.readMeters().recordedDISeconds == 0.0f);
+}
+
+void testSyntheticLinearNamExactAndAdversarialJson() {
+  const std::string json = R"({"version":"0.5.4","architecture":"Linear",
+    "config":{"receptive_field":2,"bias":true},"weights":[0.25,0.5,0.1],"sample_rate":48000})";
+  std::string err;
+  auto m = NamModel::loadFromJsonBytes(reinterpret_cast<const uint8_t*>(json.data()),
+                                       json.size(), 64, &err);
+  CHECK_MSG(m != nullptr, "%s", err.c_str());
+  if (m) {
+    const float in[5] = {1.0f, 2.0f, -1.0f, 0.0f, 0.5f};
+    const float expect[5] = {0.6f, 1.35f, 0.1f, -0.15f, 0.35f};
+    float out[5] = {};
+    m->process(in, out, 5);
+    for (int i = 0; i < 5; ++i) CHECK_MSG(std::fabs(out[i] - expect[i]) < 1e-5f, "i=%d", i);
+  }
+  // UTF-8 BOM tolerated.
+  const std::string bom = "\xEF\xBB\xBF" + json;
+  CHECK(NamModel::loadFromJsonBytes(reinterpret_cast<const uint8_t*>(bom.data()), bom.size(), 64,
+                                    nullptr) != nullptr);
+  std::string deep(200, '[');
+  CHECK(NamModel::loadFromJsonBytes(reinterpret_cast<const uint8_t*>(deep.data()), deep.size(),
+                                    64, &err) == nullptr);
+  CHECK(NamModel::loadFromJsonBytes(nullptr, 0, 64, &err) == nullptr);
+}
+
+// MARK: - 5. YIN chromatic tuner
+
+void testYinTunerDetectsOpenStrings() {
+  struct Case { double hz; int midi; };
+  for (const Case c : {Case{82.4069, 40}, Case{110.0, 45}, Case{329.63, 64}}) {
+    AmpSignalChain chain(48000.0, 512);
+    AmpChainParams p;
+    p.monitorEnabled = false;
+    p.tunerMute = true;
+    chain.updateParams(p);
+    const std::vector<float> in = sineMix(4096, 48000.0, {{0.35, c.hz}});
+    std::vector<float> l, r;
+    renderBlocks(chain, &in, 4096, 512, l, r);
+    const TunerReading t = chain.computeTunerReading();
+    CHECK_MSG(t.valid, "%.2f Hz invalid", c.hz);
+    CHECK_MSG(t.midiNote == c.midi, "%.2f Hz midi=%d", c.hz, t.midiNote);
+    CHECK_MSG(std::fabs(t.frequencyHz - c.hz) < 0.5, "%.2f Hz got %.3f", c.hz, t.frequencyHz);
+    CHECK_MSG(std::fabs(t.centsOffset) < 4.0f, "%.2f Hz cents=%.2f", c.hz, t.centsOffset);
+    CHECK_MSG(peakAbs(l) < 1e-6f && peakAbs(r) < 1e-6f, "tunerMute leak %g", peakAbs(l));
+    std::printf("    %.4f Hz -> %.3f Hz midi=%d cents=%+.2f conf=%.2f\n", c.hz, t.frequencyHz,
+                t.midiNote, t.centsOffset, t.confidence);
+  }
+  AmpSignalChain quiet(48000.0, 512);
+  CHECK(!quiet.computeTunerReading().valid);
+}
+
+// MARK: - 6. Lock-free StereoSpscRingBuffer
+
+void testRingBufferPrimingTransferUnderrunAndDrift() {
+  auto ring = std::make_unique<StereoSpscRingBuffer>();
+  ring->reset(128, 128 * 2 + 256);
+  float ramp[4096], rampR[4096];
+  for (int i = 0; i < 4096; ++i) {
+    ramp[i] = static_cast<float>(i + 1);
+    rampR[i] = -static_cast<float>(i + 1);
+  }
+  float l[1024], r[1024];
+  // Priming.
+  CHECK(ring->pullForOutput(l, r, 64) == StereoSpscRingBuffer::PullResult::Priming);
+  CHECK(l[0] == 0.0f && r[63] == 0.0f);
+  ring->write(ramp, rampR, 100);
+  CHECK(ring->pullForOutput(l, r, 64) == StereoSpscRingBuffer::PullResult::Priming);
+  CHECK(ring->availableToRead() == 100);
+  ring->write(ramp + 100, rampR + 100, 28);
+  CHECK(ring->pullForOutput(l, r, 64) == StereoSpscRingBuffer::PullResult::Ok);
+  CHECK(ring->isPrimed());
+  CHECK(l[0] == 1.0f && l[63] == 64.0f && r[63] == -64.0f);
+  // Steady-state transfer with continuity.
+  int next = 128;
+  float expect = 65.0f;
+  bool continuous = true;
+  for (int it = 0; it < 50; ++it) {
+    ring->write(ramp + next, rampR + next, 64);
+    next += 64;
+    CHECK(ring->pullForOutput(l, r, 64) == StereoSpscRingBuffer::PullResult::Ok);
+    for (int i = 0; i < 64; ++i) {
+      if (l[i] != expect || r[i] != -expect) continuous = false;
+      expect += 1.0f;
+    }
+  }
+  CHECK(continuous);
+  CHECK(ring->availableToRead() == 64);
+  CHECK(ring->underrunCount() == 0 && ring->overrunCount() == 0);
+  // Underrun: 64 available, 128 requested -> fade tail + zero fill + re-prime.
+  // Pending frames hold values expect .. expect + 63.
+  CHECK(ring->pullForOutput(l, r, 128) == StereoSpscRingBuffer::PullResult::Underrun);
+  CHECK(ring->underrunCount() == 1);
+  CHECK(!ring->isPrimed());
+  CHECK(l[0] == expect && l[47] == expect + 47.0f);  // untouched pre-fade samples
+  CHECK(l[63] == 0.0f && r[63] == 0.0f);              // fade reaches zero
+  CHECK(l[56] < expect + 56.0f && l[56] > 0.0f);      // mid-fade attenuated
+  bool zeroTail = true;
+  for (int i = 64; i < 128; ++i) zeroTail &= (l[i] == 0.0f && r[i] == 0.0f);
+  CHECK(zeroTail);
+  // Clock-drift trimming.
+  ring->reset(128, 512);
+  ring->write(ramp, rampR, 128);
+  CHECK(ring->pullForOutput(l, r, 64) == StereoSpscRingBuffer::PullResult::Ok);
+  ring->write(ramp + 128, rampR + 128, 600);  // 664 buffered > maxFill 512
+  CHECK(ring->pullForOutput(l, r, 64) == StereoSpscRingBuffer::PullResult::Ok);
+  CHECK(ring->overrunCount() == 1);
+  CHECK(ring->availableToRead() == 64);  // trimmed to prime (128) then read 64
+  // Newest 128 frames kept: write positions 600..727 -> values 601..728.
+  CHECK_MSG(l[0] == 601.0f, "first kept frame %g", l[0]);
+  // Producer overflow drops excess safely.
+  ring->reset(128, 512);
+  std::vector<float> big(20000, 0.5f);
+  CHECK(ring->write(big.data(), big.data(), 20000) == StereoSpscRingBuffer::kCapacity);
+  CHECK(ring->producerDropCount() == 1);
+  CHECK(ring->availableToWrite() == 0);
+}
+
+void testRingBufferThreadedSpscStress() {
+  auto ring = std::make_unique<StereoSpscRingBuffer>();
+  ring->reset(256, 16000);
+  constexpr uint32_t kTotal = 2'000'000;
+  std::atomic<bool> done{false};
+  std::thread producer([&] {
+    std::mt19937 rng(7);
+    std::vector<float> l(1024), r(1024);
+    uint32_t sent = 0;
+    while (sent < kTotal) {
+      const uint32_t n = std::min<uint32_t>(1 + rng() % 700, kTotal - sent);
+      for (uint32_t i = 0; i < n; ++i) {
+        l[i] = static_cast<float>((sent + i) % 1000003);
+        r[i] = -l[i];
+      }
+      uint32_t w = 0;
+      while (w < n) {
+        // Only offer what fits so the drop counter must stay at zero.
+        const uint32_t space = std::min(ring->availableToWrite(), n - w);
+        if (space == 0) {
+          std::this_thread::yield();
+          continue;
+        }
+        w += ring->write(l.data() + w, r.data() + w, space);
+      }
+      sent += n;
+    }
+    done.store(true);
+  });
+  std::mt19937 rng(9);
+  std::vector<float> l(1024), r(1024);
+  uint32_t got = 0;
+  bool ordered = true;
+  while (got < kTotal) {
+    const uint32_t n = 1 + rng() % 900;
+    const uint32_t k = ring->read(l.data(), r.data(), n);
+    for (uint32_t i = 0; i < k; ++i) {
+      const float e = static_cast<float>((got + i) % 1000003);
+      if (l[i] != e || r[i] != -e) ordered = false;
+    }
+    got += k;
+    if (k == 0) std::this_thread::yield();
+  }
+  producer.join();
+  CHECK(ordered);
+  CHECK(got == kTotal);
+  CHECK(ring->producerDropCount() == 0);
+}
+
+void testRenderTelemetryRecordsAndDrains() {
+  AmpSignalChain chain(48000.0, 256);
+  chain.recordRenderCallbackTiming(64, 100000, 2000, 0, 1333333);
+  chain.recordRenderCallbackTiming(64, 2000000, 2000, 1, 5000000);  // overrun + late + pull err
+  const auto t = chain.drainRenderTelemetry();
+  CHECK(t.callbackCount == 2 && t.overrunCount == 1 && t.lateGapCount == 1);
+  CHECK(t.pullErrorCount == 1 && t.lastPullStatus == 1 && t.minFrames == 64);
+  CHECK(t.dspOptimized);
+  const auto t2 = chain.peekRenderTelemetry();
+  CHECK(t2.callbackCount == 0 && t2.lifetimeCallbacks == 2 && t2.lifetimeOverruns == 1);
+  chain.resetRenderTelemetry();
+  CHECK(chain.peekRenderTelemetry().lifetimeCallbacks == 0);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  gAssetRoot = (argc > 1) ? fs::path(argv[1])
+                          : fs::path(__FILE__).parent_path() / ".." / ".." / "assets" / "tone";
+  gAssetRoot = fs::weakly_canonical(gAssetRoot);
+  std::printf("Amp DSP host tests (assets: %s)\n", gAssetRoot.string().c_str());
+
+  runTest("RealFft512 matches naive DFT + iOS radix-2 oracle", testRealFftMatchesNaiveDftAndIosOracle);
+  runTest("Convolver delta exact across head + FFT tail", testConvolverDeltaMatchesImpulseAcrossHeadAndTail);
+  runTest("Convolver random IR x block sizes {1,64,100,256,480,1024} vs direct conv",
+          testConvolverRandomIrAllBlockSizesMatchesDirectConvolution);
+  runTest("All 64 bundled .nam load (file+bytes) & run", testAllBundledNamModelsLoadAndRun);
+  runTest("All 12 bundled IRs load (file+bytes, 44.1/48/96k)", testAllBundledIrsLoadFromFileAndBytes);
+  runTest("All 4 bundled DI loops load (file+bytes) & audition", testAllBundledDiLoopsLoadAndAudition);
+  runTest("Full chain presets (Mayer Solo, J-Rock Rhythm/Solo)", testFullChainPresetsProduceFiniteLimitedStereo);
+  runTest("5 Drive modes finite & distinct", testAllFiveDriveModesFiniteAndDistinct);
+  runTest("Section pan / level offset", testSectionPanLevelAndTunerMute);
+  runTest("HotSwapSlot rapid swaps + crossfade + GC", testHotSwapRapidSwapsStayFiniteAndReclaim);
+  runTest("SampleRateAdaptedNam 44.1/96k + DI survives prepare", testSampleRateAdaptedNamAndPrepare);
+  runTest("Synthetic Linear NAM exact + adversarial JSON", testSyntheticLinearNamExactAndAdversarialJson);
+  runTest("YIN tuner E2/A2/E4 + tunerMute", testYinTunerDetectsOpenStrings);
+  runTest("StereoSpscRingBuffer priming/transfer/underrun/drift", testRingBufferPrimingTransferUnderrunAndDrift);
+  runTest("StereoSpscRingBuffer threaded SPSC stress", testRingBufferThreadedSpscStress);
+  runTest("Render telemetry record/drain/reset", testRenderTelemetryRecordsAndDrains);
+
+  std::printf("\n%d tests, %d passed, %d failed | %d checks, %d failed\n", gTests,
+              gTests - gTestFailures, gTestFailures, gChecks, gFailures);
+  return gFailures == 0 ? 0 : 1;
+}
