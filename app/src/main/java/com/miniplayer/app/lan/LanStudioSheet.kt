@@ -8,6 +8,8 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -295,16 +297,21 @@ class LanStudioController(
             currentlyPlayingItemIdProvider = { currentlyPlayingItemIdProvider() },
         )
         val guitarRig = GuitarRigHolder.getOrCreate(appContext)
+        val mainHandler = Handler(Looper.getMainLooper())
         val instance = LanStudioServer(
             config = cfg,
             core = coreProvider(),
             storage = storageGateway,
             toneStore = guitarRig.store,
             onTonePresetsImported = { selectId ->
-                guitarRig.reloadFromStore(selectPresetId = selectId)
+                mainHandler.post {
+                    guitarRig.reloadFromStore(selectPresetId = selectId)
+                }
             },
             onToneArrangementsImported = {
-                guitarRig.reloadArrangementsFromStore()
+                mainHandler.post {
+                    guitarRig.reloadArrangementsFromStore()
+                }
             },
         )
         try {

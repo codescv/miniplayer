@@ -2183,7 +2183,7 @@ class GuitarRigController(
                     out.write(buf, 0, n)
                 }
                 if (total == 0) {
-                    emitNotice(ToneNotice.FileTooLarge)
+                    emitNotice(ToneNotice.UnsupportedToneFile)
                     null
                 } else {
                     out.toByteArray()

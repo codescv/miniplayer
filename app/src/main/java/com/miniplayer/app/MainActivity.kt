@@ -49,7 +49,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        if (intent != null) {
+        if (savedInstanceState == null && intent != null) {
             pendingIncomingIntent.value = intent
         }
         setContent {
