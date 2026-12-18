@@ -43,6 +43,7 @@ struct AndroidAudioStatus {
   int32_t inputFormatActual = 0;
   int32_t inputHardwareFormat = 0;
   bool adpfActive = false;
+  int32_t inputSessionId = 0;
 };
 
 /// Direct NDK AAudio host for `AmpSignalChain`:
@@ -61,6 +62,8 @@ struct AndroidAudioStatus {
 class AndroidAudioEngine {
  public:
   static constexpr int32_t kMaxDspBlockFrames = 1024;
+  static constexpr int32_t kInputFlagPreferHighRes = 1 << 0;
+  static constexpr int32_t kInputFlagUnprocessedUnsupported = 1 << 1;
 
   explicit AndroidAudioEngine(AmpSignalChain* chain);
   ~AndroidAudioEngine();
@@ -71,11 +74,13 @@ class AndroidAudioEngine {
   /// Opens + prepares + starts streams. Any running streams are stopped first.
   /// `requestedInputPreset`: 0 = Auto ladder, or an explicit
   /// `AAUDIO_INPUT_PRESET_*` constant (e.g. 9=UNPROCESSED, 1=GENERIC,
-  /// 10=VOICE_PERFORMANCE, 6=VOICE_RECOGNITION).
+  /// 10=VOICE_PERFORMANCE, 6=VOICE_RECOGNITION, 5=CAMCORDER).
+  /// `inputFlags`: bitmask of `kInputFlag*`.
   AndroidAudioStatus start(bool liveInput, int32_t inputDeviceId,
                            int32_t outputDeviceId, int32_t bufferFrames,
                            int32_t requestedInputChannels,
-                           int32_t requestedInputPreset = 0);
+                           int32_t requestedInputPreset = 0,
+                           int32_t inputFlags = 0);
   void stop();
 
   bool isRunning() const { return running_.load(std::memory_order_acquire); }
@@ -112,7 +117,7 @@ class AndroidAudioEngine {
   aaudio_result_t openOutput(int32_t deviceId, int32_t bufferFrames);
   aaudio_result_t openInput(int32_t deviceId, int32_t sampleRate,
                             int32_t requestedChannels,
-                            int32_t requestedPreset);
+                            int32_t requestedPreset, int32_t inputFlags);
   void closeStreamsLocked();
   AndroidAudioStatus buildStatusLocked();
 
@@ -135,6 +140,7 @@ class AndroidAudioEngine {
   InputSampleFormat inputFormat_ = InputSampleFormat::PcmFloat;
   int32_t inputFormatActual_ = 0;
   int32_t inputHardwareFormat_ = 0;
+  int32_t inputSessionId_ = 0;
   std::string lastErrorMessage_;
 
   // ADPF session (created on first outputCallback, closed in closeStreamsLocked

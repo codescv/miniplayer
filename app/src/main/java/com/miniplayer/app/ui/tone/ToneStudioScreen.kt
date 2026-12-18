@@ -491,6 +491,10 @@ fun ToneStudioScreen(
                         controller = controller,
                         inputGainDb = state.ioSettings.inputGainDb,
                         onClearClip = { controller.clearInputClipLatch() },
+                        onApplyQuickPad = { padDb ->
+                            controller.updateIOSettings { it.copy(inputGainDb = padDb) }
+                            controller.clearInputClipLatch()
+                        },
                         onOpenIoSheet = { showIoSheet = true },
                     )
                 }
@@ -992,11 +996,13 @@ private fun ToneDualLevelMeters(
     controller: GuitarRigController,
     inputGainDb: Float,
     onClearClip: () -> Unit,
+    onApplyQuickPad: (Float) -> Unit,
     onOpenIoSheet: () -> Unit,
 ) {
     val s = LocalAppStrings.current
     val telemetry by controller.telemetry.collectAsState()
     val hasTrim = abs(inputGainDb) >= 0.1f
+    val isHot = telemetry.inputClipped
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier
@@ -1022,13 +1028,30 @@ private fun ToneDualLevelMeters(
                 modifier = Modifier.weight(1f),
             )
         }
-        if (telemetry.inputClipped || hasTrim) {
+        if (isHot || hasTrim) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val isHot = telemetry.inputClipped
+                if (isHot && inputGainDb > -6.0f) {
+                    Surface(
+                        shape = CircleShape,
+                        color = ToneAccent.Coral.copy(alpha = 0.16f),
+                        border = BorderStroke(0.75.dp, ToneAccent.Coral.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable { onApplyQuickPad(-18f) },
+                    ) {
+                        Text(
+                            text = s.toneMeterQuickPad18,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ToneAccent.Coral,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                }
                 val trimFormatted = String.format(Locale.US, "%+.1f dB", inputGainDb)
                 val pillText = if (isHot) {
                     if (hasTrim) "${s.toneMeterInputHotAction} ($trimFormatted)" else s.toneMeterInputHotAction

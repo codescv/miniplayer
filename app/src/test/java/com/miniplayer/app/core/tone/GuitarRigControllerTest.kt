@@ -32,6 +32,7 @@ class GuitarRigControllerTest {
     private lateinit var fakeRoute: FakeAudioRouteMonitorPort
     private lateinit var fakeFgs: FakeGuitarFgsPort
     private lateinit var fakePlayback: FakeGuitarPlaybackPort
+    private lateinit var fakeEffectGuard: FakeInputEffectGuard
     private lateinit var controller: GuitarRigController
 
     @Before
@@ -44,6 +45,7 @@ class GuitarRigControllerTest {
         fakeRoute = FakeAudioRouteMonitorPort()
         fakeFgs = FakeGuitarFgsPort()
         fakePlayback = FakeGuitarPlaybackPort()
+        fakeEffectGuard = FakeInputEffectGuard()
         controller = GuitarRigController(
             context = null,
             store = store,
@@ -57,6 +59,7 @@ class GuitarRigControllerTest {
             audioControlDispatcher = Dispatchers.Unconfined,
             routeDebounceMs = 0L,
             meterPollIntervalMs = 60_000L, // unit tests invoke pollMetersOnce directly
+            inputEffectGuard = fakeEffectGuard,
         )
     }
 
@@ -311,21 +314,74 @@ class GuitarRigControllerTest {
             inputChannelCount = 1,
             inputDeviceId = 1104,
             outputDeviceId = 1093,
+            inputSupportsHighResPcm = true,
+            unprocessedInputSupported = false,
+            inputEncodingsSummary = "I16,I24",
         )
         fakeFgs.permissionGranted = true
         controller.refreshAudioRoute(autoRecognizeInterface = true)
         controller.setLiveMonitor(true)
         assertEquals(0, fakeEngine.lastRequestedInputPreset)
+        assertEquals(
+            NativeAmpBridge.INPUT_FLAG_PREFER_HIGH_RES or NativeAmpBridge.INPUT_FLAG_UNPROCESSED_UNSUPPORTED,
+            fakeEngine.lastInputFlags,
+        )
 
-        controller.updateIOSettings { it.copy(inputPreset = AndroidInputPreset.GENERIC, inputGainDb = -18f) }
-        assertEquals(AndroidInputPreset.GENERIC.aaudioValue, fakeEngine.lastRequestedInputPreset)
+        controller.updateIOSettings { it.copy(inputPreset = AndroidInputPreset.CAMCORDER, inputGainDb = -18f) }
+        assertEquals(AndroidInputPreset.CAMCORDER.aaudioValue, fakeEngine.lastRequestedInputPreset)
         assertEquals(-18f, fakeEngine.lastFloats[NativeAmpBridge.F_INPUT_GAIN_DB], 1e-4f)
 
         val diag = controller.diagnosticsLines().joinToString("\n")
-        assertTrue("Diagnostics should include inPreset", diag.contains("inPreset=UNPROC(req=generic)"))
+        assertTrue("Diagnostics should include inPreset", diag.contains("inPreset=UNPROC(req=camcorder)"))
         assertTrue("Diagnostics should include inFmt", diag.contains("inFmt=I24(hw=I24)"))
+        assertTrue("Diagnostics should include inEnc", diag.contains("inEnc=[I16,I24]"))
+        assertTrue("Diagnostics should include unprocProp=false", diag.contains("unprocProp=false"))
+        assertTrue("Diagnostics should include sid=42", diag.contains("sid=42"))
         assertTrue("Diagnostics should include adpf=1", diag.contains("adpf=1"))
         assertTrue("Diagnostics should include inGainDb=-18.0", diag.contains("inGainDb=-18.0"))
+        assertTrue("Diagnostics should include InputEffects", diag.contains("InputEffects: fx=(sid=42 agc=off(was=on))"))
+        assertEquals(listOf(42, 42), fakeEffectGuard.attachedSessions)
+        assertTrue("Effect guard should release prior effects before stream rebuild", fakeEffectGuard.releaseCount >= 2)
+
+        controller.setLiveMonitor(false)
+        assertTrue("Effect guard should release when live monitor stops", fakeEffectGuard.releaseCount >= 3)
+
+        val perfLine = GuitarRigController.formatRenderTelemetry(
+            t = NativeAmpRenderTelemetry.empty().copy(callbackCount = 10, sampleRate = 48_000.0, lastFrames = 192),
+            status = fakeEngine.getAudioStatus(),
+            reason = "test",
+            mode = "liveInput",
+            isPlaying = false,
+            inputGainDb = 0f,
+            rawInPeakLinear = 0.977f,
+            rawInRmsLinear = 0.5f,
+            inPeakLinear = 0.977f,
+            outPeakLinear = 0.5f,
+            inClip = true,
+            limHit = true,
+            requestedInputDeviceId = 1104,
+        )
+        assertTrue("Telemetry should include exact rawIn peak+rms", perfLine.contains("rawIn=-0.2[pk=0.977,rms=-6]"))
+        assertTrue("Telemetry should include inDev and sid", perfLine.contains("inDev=1104(req=1104) sid=42"))
+
+        // Verify computeInputFlags edge cases & AndroidInputEffectGuard formatting helpers
+        assertEquals(
+            NativeAmpBridge.INPUT_FLAG_PREFER_HIGH_RES,
+            GuitarRigController.computeInputFlags(
+                AudioRouteSummary(isUSBInterface = true, inputSupportsHighResPcm = false, inputEncodingsSummary = "", unprocessedInputSupported = true),
+            ),
+        )
+        assertEquals(
+            0,
+            GuitarRigController.computeInputFlags(
+                AudioRouteSummary(isUSBInterface = false, inputSupportsHighResPcm = false, inputEncodingsSummary = "I16", unprocessedInputSupported = true),
+            ),
+        )
+        assertEquals("UNPROC", AndroidInputEffectGuard.audioSourceLabel(9))
+        assertEquals("CAMCORDER", AndroidInputEffectGuard.audioSourceLabel(5))
+        assertEquals("I24", AndroidInputEffectGuard.encodingLabel(21))
+        assertEquals("I32", AndroidInputEffectGuard.encodingLabel(22))
+        assertEquals("none", AndroidInputEffectGuard.formatDescriptors(null))
     }
 
     // MARK: - Fakes
@@ -336,6 +392,7 @@ class GuitarRigControllerTest {
         var disconnected = false
         var lastLiveInput = false
         var lastRequestedInputPreset = -1
+        var lastInputFlags = -1
         var streamSampleRate = 48_000
         var ampLoadCount = 0
         var pedalLoadCount = 0
@@ -356,11 +413,13 @@ class GuitarRigControllerTest {
             bufferFrames: Int,
             requestedInputChannels: Int,
             requestedInputPreset: Int,
+            inputFlags: Int,
         ): NativeAudioStatus {
             running = true
             disconnected = false
             lastLiveInput = liveInput
             lastRequestedInputPreset = requestedInputPreset
+            lastInputFlags = inputFlags
             return getAudioStatus()
         }
 
@@ -396,6 +455,7 @@ class GuitarRigControllerTest {
             inputFormatActual = 3,
             inputHardwareFormat = 3,
             adpfActive = true,
+            inputSessionId = if (lastLiveInput) 42 else 0,
         )
 
         override fun updateParametersPacked(bools: BooleanArray, ints: IntArray, floats: FloatArray) {
@@ -458,6 +518,23 @@ class GuitarRigControllerTest {
 
         override fun startMonitoring(onRouteChanged: () -> Unit) {}
         override fun stopMonitoring() {}
+    }
+
+    private class FakeInputEffectGuard : InputEffectGuardPort {
+        val attachedSessions = mutableListOf<Int>()
+        var releaseCount = 0
+
+        override fun attachAndDisable(sessionId: Int): String {
+            attachedSessions.add(sessionId)
+            return "sid=$sessionId agc=off(was=on)"
+        }
+
+        override fun release() {
+            releaseCount++
+        }
+
+        override fun describeActiveRecording(sessionId: Int): String =
+            "n=1 sid=$sessionId src=UNPROC(cli=UNPROC) dev=\"RODE AI-1\"(id=1104,type=11) fmt=I24/48000/ch1 fx=[none] cliFx=[none]"
     }
 
     private class FakeGuitarFgsPort : GuitarFgsPort {

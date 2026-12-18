@@ -16,8 +16,8 @@ android {
         applicationId = "com.miniplayer.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10403
-        versionName = "1.4.3"
+        versionCode = 10404
+        versionName = "1.4.4"
 
         ndk {
             // Intentional APK-size optimization: drops x86/x86_64 shipped by onnxruntime-android

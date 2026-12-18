@@ -1,9 +1,12 @@
 package com.miniplayer.app.core.tone
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 
@@ -35,6 +38,7 @@ class AndroidAudioRouteMonitor(
 
     private var callback: AudioDeviceCallback? = null
 
+    @SuppressLint("InlinedApi")
     override fun queryRoute(status: NativeAudioStatus?): AudioRouteQueryResult {
         val am = audioManager ?: return AudioRouteQueryResult(AudioRouteSummary.DISCONNECTED)
         val inputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS).toList() }.getOrDefault(emptyList())
@@ -87,6 +91,26 @@ class AndroidAudioRouteMonitor(
             0.0
         }
 
+        val encSet = LinkedHashSet<Int>()
+        chosenIn?.encodings?.forEach { encSet.add(it) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            chosenIn?.audioProfiles?.forEach { prof -> encSet.add(prof.format) }
+        }
+        val supportsHighRes = encSet.any {
+            it == AudioFormat.ENCODING_PCM_24BIT_PACKED || it == AudioFormat.ENCODING_PCM_32BIT
+        }
+        val encodingsSummary = encSet.map { AndroidInputEffectGuard.encodingLabel(it) }
+            .distinct()
+            .joinToString(",")
+        // Per AOSP / Android CDD, PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED returns "true"
+        // when supported and `null` when NOT supported.
+        val unprocessedSupported = runCatching {
+            am.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED)
+        }.fold(
+            onSuccess = { it.equals("true", ignoreCase = true) },
+            onFailure = { true },
+        )
+
         val summary = AudioRouteSummary(
             inputName = inName,
             outputName = outName,
@@ -98,6 +122,9 @@ class AndroidAudioRouteMonitor(
             inputChannelCount = inChannels,
             inputDeviceId = chosenIn?.id ?: 0,
             outputDeviceId = chosenOut?.id ?: 0,
+            inputSupportsHighResPcm = supportsHighRes,
+            unprocessedInputSupported = unprocessedSupported,
+            inputEncodingsSummary = encodingsSummary,
         )
         return AudioRouteQueryResult(
             summary = summary,

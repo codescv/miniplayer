@@ -638,6 +638,7 @@ interface AppStrings {
     val toneIoInputPresetHint: String
     val toneIoInputPadHeader: String
     val toneMeterInputHotAction: String
+    val toneMeterQuickPad18: String
     val toneMeterTrimChipTpl: String
     val toneAssetPickerAmpTitle: String
     val toneAssetPickerPedalTitle: String
@@ -1429,6 +1430,7 @@ interface AppStrings {
             override val toneIoInputPresetHint = "部分安卓 USB 声卡在共享模式下会被系统叠加额外麦克风增益；若 IN 容易爆表，可切换采集模式或使用下方衰减。"
             override val toneIoInputPadHeader = "快捷输入衰减 (dB)"
             override val toneMeterInputHotAction = "输入过热 · 调衰减"
+            override val toneMeterQuickPad18 = "一键 -18 dB"
             override val toneMeterTrimChipTpl = "输入增益 {0}"
             override val toneAssetPickerAmpTitle = "选择箱头模型 (NAM)"
             override val toneAssetPickerPedalTitle = "选择单块模型 (NAM)"
@@ -2115,6 +2117,7 @@ interface AppStrings {
             override val toneIoInputPresetHint = "Some Android USB HALs add mic boost in shared mode; if IN runs hot, try another preset or apply a quick input pad below."
             override val toneIoInputPadHeader = "Quick Input Pad (dB)"
             override val toneMeterInputHotAction = "IN Hot · Adjust Pad"
+            override val toneMeterQuickPad18 = "Pad -18 dB"
             override val toneMeterTrimChipTpl = "IN Trim {0}"
             override val toneAssetPickerAmpTitle = "Select Amp Model (NAM)"
             override val toneAssetPickerPedalTitle = "Select Pedal Model (NAM)"
@@ -2801,6 +2804,7 @@ interface AppStrings {
             override val toneIoInputPresetHint = "一部の Android USB HAL は共有モードでマイクゲインを自動加算します。IN が高すぎる場合はモード切替かパッド減衰をお試しください。"
             override val toneIoInputPadHeader = "クイック入力パッド (dB)"
             override val toneMeterInputHotAction = "入力過大 · パッド調整"
+            override val toneMeterQuickPad18 = "ワンタップ -18 dB"
             override val toneMeterTrimChipTpl = "入力トリム {0}"
             override val toneAssetPickerAmpTitle = "アンプモデルを選択 (NAM)"
             override val toneAssetPickerPedalTitle = "ペダルモデルを選択 (NAM)"

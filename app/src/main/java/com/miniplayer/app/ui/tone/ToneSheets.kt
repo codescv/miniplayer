@@ -1229,6 +1229,16 @@ fun AudioRouteCalibrationSheet(
                             style = MaterialTheme.typography.labelSmall.tnum(),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        val fxSummary = controller.activeInputEffectsSummary()
+                        if (nativeStatus.liveInput && fxSummary.isNotBlank()) {
+                            Text(
+                                text = fxSummary,
+                                style = MaterialTheme.typography.labelSmall.tnum(),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }

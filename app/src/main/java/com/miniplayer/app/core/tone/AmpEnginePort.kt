@@ -17,6 +17,7 @@ interface AmpEnginePort : AutoCloseable {
         bufferFrames: Int,
         requestedInputChannels: Int,
         requestedInputPreset: Int = 0,
+        inputFlags: Int = 0,
     ): NativeAudioStatus
 
     fun stopAudioStream()
@@ -78,6 +79,7 @@ class NativeAmpEnginePort(
         bufferFrames: Int,
         requestedInputChannels: Int,
         requestedInputPreset: Int,
+        inputFlags: Int,
     ): NativeAudioStatus = bridge.startAudioStream(
         liveInput = liveInput,
         inputDeviceId = inputDeviceId,
@@ -85,6 +87,7 @@ class NativeAmpEnginePort(
         bufferFrames = bufferFrames,
         requestedInputChannels = requestedInputChannels,
         requestedInputPreset = requestedInputPreset,
+        inputFlags = inputFlags,
     )
 
     override fun stopAudioStream() = bridge.stopAudioStream()

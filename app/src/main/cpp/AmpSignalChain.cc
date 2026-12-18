@@ -1343,6 +1343,7 @@ struct AmpSignalChain::Impl {
 
   // Atomic meters
   std::atomic<float> rawInPeak{0.0f};
+  std::atomic<float> rawInRms{0.0f};
   std::atomic<float> inPeak{0.0f};
   std::atomic<float> inRms{0.0f};
   std::atomic<bool> inClip{false};
@@ -1862,6 +1863,7 @@ void AmpSignalChain::processStereo(const float* inL, const float* inR,
     // 1. Extract live dry guitar input (for tuner, DI recording, and live
     // mode).
     float rawLivePeak = 0.0f;
+    float rawSumSq = 0.0f;
     for (int i = 0; i < n; ++i) {
       const float sL =
           inLSpan.empty() ? 0.0f : sanitizeSample(inLSpan[offset + i]);
@@ -1874,8 +1876,11 @@ void AmpSignalChain::processStereo(const float* inL, const float* inR,
         s = 0.5f * (sL + sR);
       scratch[i] = s;
       rawLivePeak = std::max(rawLivePeak, std::fabs(s));
+      rawSumSq += s * s;
     }
     atomicMaxFloat(impl_->rawInPeak, rawLivePeak);
+    impl_->rawInRms.store(std::sqrt(rawSumSq / static_cast<float>(n)),
+                          std::memory_order_relaxed);
 
     // Feed chromatic tuner ring buffer with pure dry guitar input.
     uint32_t wp = impl_->tunerWritePos.load(std::memory_order_relaxed);
@@ -1976,7 +1981,9 @@ void AmpSignalChain::processStereo(const float* inL, const float* inR,
     atomicMaxFloat(impl_->inPeak, peakIn);
     impl_->inRms.store(std::sqrt(sumSqIn / static_cast<float>(n)),
                        std::memory_order_relaxed);
-    if (peakIn >= 0.99f) impl_->inClip.store(true, std::memory_order_relaxed);
+    // Flag both hard digital clipping and upstream OS/HAL soft-limiters that
+    // clamp peaks right below 0 dBFS (~0.95..0.989, -0.45..-0.09 dBFS).
+    if (peakIn >= 0.95f) impl_->inClip.store(true, std::memory_order_relaxed);
 
     // 2. Noise Gate (with 6 dB hysteresis)
     if (p.gateEnabled) {
@@ -2584,6 +2591,7 @@ AmpMetersSnapshot AmpSignalChain::readMeters(bool resetClip) {
   snap.isRecordingDI = impl_->recordingNow.load(std::memory_order_relaxed);
   snap.rawInputPeakLinear =
       impl_->rawInPeak.exchange(0.0f, std::memory_order_relaxed);
+  snap.rawInputRmsLinear = impl_->rawInRms.load(std::memory_order_relaxed);
   return snap;
 }
 

@@ -10,6 +10,10 @@ class NativeAmpBridge(sampleRate: Double = 48_000.0, maxBlockSize: Int = 1024) :
         const val INT_COUNT = 3
         const val FLOAT_COUNT = 32
 
+        // Bitmask flags for startAudioStream(..., inputFlags) (mirrors AndroidAudioEngine::kInputFlag*)
+        const val INPUT_FLAG_PREFER_HIGH_RES = 1 shl 0
+        const val INPUT_FLAG_UNPROCESSED_UNSUPPORTED = 1 shl 1
+
         // Bool indices [0..14]
         const val B_MONITOR_ENABLED = 0
         const val B_TUNER_MUTE = 1
@@ -112,6 +116,7 @@ class NativeAmpBridge(sampleRate: Double = 48_000.0, maxBlockSize: Int = 1024) :
         bufferFrames: Int,
         requestedInputChannels: Int,
         requestedInputPreset: Int = 0,
+        inputFlags: Int = 0,
     ): NativeAudioStatus = rwLock.read {
         val h = handle
         if (h != 0L) {
@@ -123,6 +128,7 @@ class NativeAmpBridge(sampleRate: Double = 48_000.0, maxBlockSize: Int = 1024) :
                 bufferFrames,
                 requestedInputChannels,
                 requestedInputPreset,
+                inputFlags,
             )
         } else {
             NativeAudioStatus.unavailable("Native DSP library unavailable")
@@ -317,6 +323,7 @@ class NativeAmpBridge(sampleRate: Double = 48_000.0, maxBlockSize: Int = 1024) :
         bufferFrames: Int,
         requestedInputChannels: Int,
         requestedInputPreset: Int,
+        inputFlags: Int,
     ): NativeAudioStatus
     private external fun nativeStopAudioStream(handle: Long)
     private external fun nativeIsAudioStreamRunning(handle: Long): Boolean
@@ -425,9 +432,10 @@ data class NativeAmpMeters(
     val recordedDISeconds: Float,
     val isRecordingDI: Boolean,
     val rawInputPeakLinear: Float = 0f,
+    val rawInputRmsLinear: Float = 0f,
 ) {
     companion object {
-        fun empty(): NativeAmpMeters = NativeAmpMeters(0f, 0f, false, 0f, 0f, false, 0f, false, 0f)
+        fun empty(): NativeAmpMeters = NativeAmpMeters(0f, 0f, false, 0f, 0f, false, 0f, false, 0f, 0f)
     }
 }
 
@@ -468,6 +476,7 @@ data class NativeAudioStatus(
     val inputFormatActual: Int = 0,
     val inputHardwareFormat: Int = 0,
     val adpfActive: Boolean = false,
+    val inputSessionId: Int = 0,
 ) {
     val inputFormatLabel: String
         get() = formatLabel(inputFormatActual)
@@ -524,6 +533,7 @@ data class NativeAudioStatus(
             inputFormatActual = 0,
             inputHardwareFormat = 0,
             adpfActive = false,
+            inputSessionId = 0,
         )
     }
 }

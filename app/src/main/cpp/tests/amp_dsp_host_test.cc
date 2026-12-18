@@ -899,9 +899,21 @@ void testRawInputPeakTracksPreTrimSignal() {
   chain.processStereo(inL.data(), inR.data(), outL.data(), outR.data(), 256);
   const auto m = chain.readMeters(false);
   CHECK(std::fabs(m.rawInputPeakLinear - 0.8f) < 1e-4f);
+  CHECK(std::fabs(m.rawInputRmsLinear - 0.8f) < 1e-4f);
   const float expectedTrimmed = 0.8f * std::pow(10.0f, -18.0f / 20.0f);
   CHECK(std::fabs(m.inputPeakLinear - expectedTrimmed) < 1e-3f);
   CHECK(!m.inputClipped);
+
+  // An upstream OS/HAL soft-limiter capping at -0.35 dBFS (0.96 linear) must
+  // still trigger inputClipped when inputGainDb == 0.0 so the UI warns the user.
+  p.inputGainDb = 0.0f;
+  chain.updateParams(p);
+  std::vector<float> hotIn(256, 0.96f);
+  chain.processStereo(hotIn.data(), hotIn.data(), outL.data(), outR.data(), 256);
+  const auto mHot = chain.readMeters(true);
+  CHECK(std::fabs(mHot.rawInputPeakLinear - 0.96f) < 1e-4f);
+  CHECK(std::fabs(mHot.rawInputRmsLinear - 0.96f) < 1e-4f);
+  CHECK(mHot.inputClipped);
 }
 
 }  // namespace

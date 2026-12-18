@@ -534,6 +534,9 @@ enum class AndroidInputPreset(
 
     @SerialName("voiceRecognition")
     VOICE_RECOGNITION("voiceRecognition", 6, "Voice Rec"),
+
+    @SerialName("camcorder")
+    CAMCORDER("camcorder", 5, "Camcorder"),
 }
 
 /** Persisted global audio I/O & calibration settings for the guitar rig. */
@@ -626,6 +629,9 @@ data class AudioRouteSummary(
     val inputChannelCount: Int = 1,
     val inputDeviceId: Int = 0,
     val outputDeviceId: Int = 0,
+    val inputSupportsHighResPcm: Boolean = false,
+    val unprocessedInputSupported: Boolean = true,
+    val inputEncodingsSummary: String = "",
 ) {
     companion object {
         val DISCONNECTED = AudioRouteSummary()

@@ -152,6 +152,18 @@ class NativeAmpBridgeJniContractTest {
         assertEquals(3, NativeAmpBridge.INT_COUNT)
         assertEquals(32, NativeAmpBridge.FLOAT_COUNT)
 
+        val engineHeader = File(cppDir, "AndroidAudioEngine.h").readText()
+        assertTrue(
+            "AndroidAudioEngine.h must define kInputFlagPreferHighRes = 1 << 0",
+            engineHeader.contains("kInputFlagPreferHighRes = 1 << 0"),
+        )
+        assertTrue(
+            "AndroidAudioEngine.h must define kInputFlagUnprocessedUnsupported = 1 << 1",
+            engineHeader.contains("kInputFlagUnprocessedUnsupported = 1 << 1"),
+        )
+        assertEquals(1, NativeAmpBridge.INPUT_FLAG_PREFER_HIGH_RES)
+        assertEquals(2, NativeAmpBridge.INPUT_FLAG_UNPROCESSED_UNSUPPORTED)
+
         val kotlinConsts: Map<String, Int> = NativeAmpBridge.Companion::class.java.declaredFields
             .plus(NativeAmpBridge::class.java.declaredFields)
             .filter { Modifier.isStatic(it.modifiers) && it.type == Integer.TYPE }

@@ -530,7 +530,7 @@ data class PlayTonePresetPayload(
 data class PlayTonePresetDocument(
     val schema: String = SCHEMA_V1,
     @SerialName("exported_at") val exportedAt: String? = Iso8601EpochMsSerializer.format(System.currentTimeMillis()),
-    @SerialName("source_app") val sourceApp: String? = "Play-Android/1.4.3",
+    @SerialName("source_app") val sourceApp: String? = "Play-Android/1.4.4",
     val presets: List<PlayTonePresetPayload>,
     @SerialName("embedded_assets") val embeddedAssets: List<PlayToneEmbeddedAsset>? = null,
 ) {
@@ -543,7 +543,7 @@ data class PlayTonePresetDocument(
 data class PlayToneArrangementDocument(
     val schema: String = SCHEMA_V1,
     @SerialName("exported_at") val exportedAt: String? = Iso8601EpochMsSerializer.format(System.currentTimeMillis()),
-    @SerialName("source_app") val sourceApp: String? = "Play-Android/1.4.3",
+    @SerialName("source_app") val sourceApp: String? = "Play-Android/1.4.4",
     val arrangements: List<SongToneArrangement>,
 ) {
     companion object {
@@ -607,7 +607,7 @@ object ToneInterchange {
         presets: List<TonePreset>,
         store: TonePresetStore,
         embedCustomAssets: Boolean = false,
-        sourceApp: String = "Play-Android/1.4.3",
+        sourceApp: String = "Play-Android/1.4.4",
     ): PlayTonePresetDocument {
         val embeddedMap = LinkedHashMap<String, PlayToneEmbeddedAsset>()
 
@@ -767,7 +767,7 @@ object ToneInterchange {
         presets: List<TonePreset>,
         store: TonePresetStore,
         embedCustomAssets: Boolean = false,
-        sourceApp: String = "Play-Android/1.4.3",
+        sourceApp: String = "Play-Android/1.4.4",
     ): ByteArray {
         val doc = makePresetDocument(
             presets = presets,
@@ -990,7 +990,7 @@ object ToneInterchange {
 
     fun exportArrangementsJson(
         arrangements: List<SongToneArrangement>,
-        sourceApp: String = "Play-Android/1.4.3",
+        sourceApp: String = "Play-Android/1.4.4",
     ): ByteArray {
         val sanitized = arrangements.map { it.sanitized() }
         val doc = PlayToneArrangementDocument(

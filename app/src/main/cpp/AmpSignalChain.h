@@ -132,6 +132,7 @@ struct AmpMetersSnapshot {
   float recordedDISeconds = 0.0f;
   bool isRecordingDI = false;
   float rawInputPeakLinear = 0.0f;
+  float rawInputRmsLinear = 0.0f;
 };
 
 struct TunerReading {
