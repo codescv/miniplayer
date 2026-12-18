@@ -2,6 +2,7 @@ package com.miniplayer.app.player
 
 import android.media.AudioFormat
 import com.miniplayer.app.core.model.*
+import com.miniplayer.app.core.tone.SongToneSection
 import com.miniplayer.app.ui.compareNaturalStrings
 import com.miniplayer.app.ui.components.ArtworkLoader
 import com.miniplayer.app.ui.sortMediaItems
@@ -739,6 +740,99 @@ class PracticeLoopEngineTest {
             scope.cancel()
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun threeWayPracticeLoopMode_suspendsNotErasesAB_andEnforcesOptionBPrecedence() {
+        val sections = listOf(
+            SongToneSection(id = "s1", label = "Intro", startMs = 0L, endMs = 30_000L, presetId = null, presetName = "Clean"),
+            SongToneSection(id = "s2", label = "Chorus", startMs = 30_000L, endMs = 70_000L, presetId = null, presetName = "Crunch"),
+            SongToneSection(id = "s3", label = "Solo", startMs = 70_000L, endMs = 120_000L, presetId = null, presetName = "Lead"),
+        )
+        engine.bindTrack(
+            state = PracticeState(
+                itemId = 42L,
+                barSnapEnabled = false,
+                activeAMs = 12_000L,
+                activeBMs = 24_000L,
+                loopEnabled = true,
+            ),
+            isVideo = false,
+            activatePracticeMode = true,
+        )
+        assertEquals(12_000L to 24_000L, engine.effectiveLoopBounds)
+        assertEquals(24_000L, fakePort.scheduledBoundaryMs)
+
+        // 1. Entering SECTION suspends manual A-B (loopEnabled=false), installs ephemeral bounds,
+        //    and PRESERVES persisted activeAMs / activeBMs untouched (Amendment A3).
+        fakePort.currentPositionMs = 45_000L
+        engine.setPracticeLoopMode(PracticeLoopMode.SECTION, sections, positionMs = 45_000L, durationMs = 240_000L)
+        assertEquals(PracticeLoopMode.SECTION, engine.practiceState.value.practiceLoopMode)
+        assertFalse(engine.practiceState.value.loopEnabled)
+        assertEquals(12_000L, engine.practiceState.value.activeAMs)
+        assertEquals(24_000L, engine.practiceState.value.activeBMs)
+        assertEquals(30_000L to 70_000L, engine.effectiveLoopBounds)
+        assertEquals(70_000L, fakePort.scheduledBoundaryMs)
+        assertTrue(engine.abLoopOwnsRepeat)
+
+        // Boundary wrap in SECTION jumps back to section start (30_000L), NOT manual A (12_000L)
+        fakePort.fireBoundary()
+        assertEquals(30_000L, fakePort.currentPositionMs)
+        assertEquals(1, engine.completedLoopCount.value)
+
+        // Seeking into Solo section (85_000L) retargets ephemeral bounds to [70_000, 120_000]
+        engine.syncPracticeLoop(sections, positionMs = 85_000L, durationMs = 240_000L)
+        assertEquals(70_000L to 120_000L, engine.effectiveLoopBounds)
+        assertEquals(120_000L, fakePort.scheduledBoundaryMs)
+        assertEquals(12_000L, engine.practiceState.value.activeAMs)
+        assertEquals(24_000L, engine.practiceState.value.activeBMs)
+
+        // 2. Entering TRACK loops [0, durationMs] and still preserves activeAMs / activeBMs
+        engine.setPracticeLoopMode(PracticeLoopMode.TRACK, sections, positionMs = 85_000L, durationMs = 240_000L)
+        assertEquals(PracticeLoopMode.TRACK, engine.practiceState.value.practiceLoopMode)
+        assertFalse(engine.practiceState.value.loopEnabled)
+        assertEquals(0L to 240_000L, engine.effectiveLoopBounds)
+        assertEquals(240_000L, fakePort.scheduledBoundaryMs)
+        assertEquals(12_000L, engine.practiceState.value.activeAMs)
+        assertEquals(24_000L, engine.practiceState.value.activeBMs)
+
+        // 3. Returning to OFF clears ephemeral bounds while keeping saved A-B points intact
+        engine.setPracticeLoopMode(PracticeLoopMode.OFF, sections, positionMs = 85_000L, durationMs = 240_000L)
+        assertEquals(PracticeLoopMode.OFF, engine.practiceState.value.practiceLoopMode)
+        assertNull(engine.ephemeralLoopBoundsFlow.value)
+        assertNull(engine.effectiveLoopBounds)
+        assertEquals(12_000L, engine.practiceState.value.activeAMs)
+        assertEquals(24_000L, engine.practiceState.value.activeBMs)
+
+        // Resuming suspended manual A-B works immediately
+        engine.toggleLoopSuspended()
+        assertTrue(engine.practiceState.value.loopEnabled)
+        assertEquals(12_000L to 24_000L, engine.effectiveLoopBounds)
+
+        // 4. Merging back to <= 1 section downgrades SECTION -> OFF
+        engine.setPracticeLoopMode(PracticeLoopMode.SECTION, sections, positionMs = 10_000L, durationMs = 240_000L)
+        assertEquals(PracticeLoopMode.SECTION, engine.practiceState.value.practiceLoopMode)
+        engine.syncPracticeLoop(sections.take(1), positionMs = 10_000L, durationMs = 240_000L)
+        assertEquals(PracticeLoopMode.OFF, engine.practiceState.value.practiceLoopMode)
+        assertNull(engine.ephemeralLoopBoundsFlow.value)
+
+        // 5. Dragging A-B handles or activating a bookmark automatically transitions mode -> OFF
+        engine.setPracticeLoopMode(PracticeLoopMode.TRACK, sections, positionMs = 10_000L, durationMs = 240_000L)
+        assertEquals(PracticeLoopMode.TRACK, engine.practiceState.value.practiceLoopMode)
+        engine.setLoopPointsFromDrag(5_000L, 15_000L, commitPersist = true)
+        assertEquals(PracticeLoopMode.OFF, engine.practiceState.value.practiceLoopMode)
+        assertNull(engine.ephemeralLoopBoundsFlow.value)
+        assertEquals(5_000L to 15_000L, engine.effectiveLoopBounds)
+
+        engine.setPracticeLoopMode(PracticeLoopMode.SECTION, sections, positionMs = 40_000L, durationMs = 240_000L)
+        engine.activateBookmark(PracticeBookmark(1L, 42L, "Riff", 2_000L, 9_000L, 0.85f))
+        assertEquals(PracticeLoopMode.OFF, engine.practiceState.value.practiceLoopMode)
+        assertNull(engine.ephemeralLoopBoundsFlow.value)
+        assertEquals(2_000L to 9_000L, engine.effectiveLoopBounds)
+
+        // 6. Tone preset binding persists
+        engine.setTonePresetId("A1000013-4E41-4D00-8001-000000000013")
+        assertEquals("A1000013-4E41-4D00-8001-000000000013", engine.practiceState.value.tonePresetId)
     }
 
     private class FakeLoopPlayerPort(override var durationMs: Long) : LoopPlayerPort {

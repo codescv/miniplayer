@@ -1,0 +1,473 @@
+package com.miniplayer.app.core.tone
+
+import android.media.AudioDeviceInfo
+import com.miniplayer.app.core.diag.AppDiagLog
+import com.miniplayer.app.core.model.MediaItem
+import com.miniplayer.app.core.model.PracticeState
+import com.miniplayer.app.player.PlaybackSnapshot
+import java.io.File
+import java.nio.file.Files
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class GuitarRigControllerTest {
+    private lateinit var tempDir: File
+    private lateinit var scope: CoroutineScope
+    private lateinit var store: TonePresetStore
+    private lateinit var tone3000: Tone3000Client
+    private lateinit var fakeEngine: FakeAmpEnginePort
+    private lateinit var fakeRoute: FakeAudioRouteMonitorPort
+    private lateinit var fakeFgs: FakeGuitarFgsPort
+    private lateinit var fakePlayback: FakeGuitarPlaybackPort
+    private lateinit var controller: GuitarRigController
+
+    @Before
+    fun setUp() {
+        tempDir = Files.createTempDirectory("guitar_rig_ctrl_test_").toFile()
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        store = TonePresetStore(File(tempDir, "tone_presets.json"), File(tempDir, "cache"))
+        tone3000 = Tone3000Client(secrets = InMemoryToneSecretStore(), ioDispatcher = Dispatchers.Unconfined)
+        fakeEngine = FakeAmpEnginePort()
+        fakeRoute = FakeAudioRouteMonitorPort()
+        fakeFgs = FakeGuitarFgsPort()
+        fakePlayback = FakeGuitarPlaybackPort()
+        controller = GuitarRigController(
+            context = null,
+            store = store,
+            tone3000 = tone3000,
+            ampEngine = fakeEngine,
+            routeMonitor = fakeRoute,
+            scope = scope,
+            assetByteLoader = { path -> "FAKE_BYTES_$path".toByteArray() },
+            fgsController = fakeFgs,
+            ioDispatcher = Dispatchers.Unconfined,
+            audioControlDispatcher = Dispatchers.Unconfined,
+            routeDebounceMs = 0L,
+            meterPollIntervalMs = 60_000L, // unit tests invoke pollMetersOnce directly
+        )
+    }
+
+    @After
+    fun tearDown() {
+        scope.cancel()
+        tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun fullRigVsAmpHeadCabIrRule_enforcedOnSelectStageAndApplyImportedAsset_P3() {
+        // Start on J-Rock Rhythm (AMP with cabEnabled=true)
+        assertTrue(controller.uiState.value.editingPreset.cabEnabled)
+
+        // Switch to John Mayer 3-Amp Trio (3-in-1) FULL_RIG -> cabEnabled MUST become false
+        val trio3in1 = TonePackCatalog.builtInAsset("builtin.amp.mayer_trio_3in1")!!
+        assertEquals(ToneAssetKind.FULL_RIG, trio3in1.kind)
+        controller.selectStage(trio3in1, ToneAssetKind.AMP)
+        assertEquals("builtin.amp.mayer_trio_3in1", controller.uiState.value.editingPreset.ampNamAssetId)
+        assertFalse("FULL_RIG must disable Cab IR", controller.uiState.value.editingPreset.cabEnabled)
+
+        // Clear cabIrAssetId to test default fallback when leaving FULL_RIG -> AMP
+        controller.mutatePreset { it.copy(cabIrAssetId = null) }
+        assertNull(controller.uiState.value.editingPreset.cabIrAssetId)
+
+        // Switch from FULL_RIG -> AMP (`builtin.amp.mayer_trio_od`) -> cabEnabled=true + default IR!
+        val trioOd = TonePackCatalog.builtInAsset("builtin.amp.mayer_trio_od")!!
+        assertEquals(ToneAssetKind.AMP, trioOd.kind)
+        controller.selectStage(trioOd, ToneAssetKind.AMP)
+        assertEquals("builtin.amp.mayer_trio_od", controller.uiState.value.editingPreset.ampNamAssetId)
+        assertTrue("AMP after FULL_RIG must re-enable Cab IR", controller.uiState.value.editingPreset.cabEnabled)
+        assertEquals(
+            TonePackCatalog.DEFAULT_CAB_IR_ASSET_ID,
+            controller.uiState.value.editingPreset.cabIrAssetId,
+        )
+
+        // Also verify applyImportedAsset obeys identical P3 rule
+        controller.applyImportedAsset(trio3in1)
+        assertFalse(controller.uiState.value.editingPreset.cabEnabled)
+        controller.mutatePreset { it.copy(cabIrAssetId = null) }
+        controller.applyImportedAsset(trioOd)
+        assertTrue(controller.uiState.value.editingPreset.cabEnabled)
+        assertEquals(TonePackCatalog.DEFAULT_CAB_IR_ASSET_ID, controller.uiState.value.editingPreset.cabIrAssetId)
+    }
+
+    @Test
+    fun liveMonitorFeedbackSafetyGuardMicPermissionFgsAndOfflineAuditionWork() {
+        // 1. Default speaker route -> feedback safety blocks live monitor
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "Built-in Mic",
+            outputName = "Speaker",
+            isUSBInterface = false,
+            isWiredSafeOutput = false,
+            isBuiltInSpeaker = true,
+            sampleRateHz = 48_000.0,
+            inputChannelCount = 1,
+            inputDeviceId = 1,
+            outputDeviceId = 2,
+        )
+        controller.setLiveMonitor(true)
+        assertFalse(controller.uiState.value.liveMonitorEnabled)
+        assertTrue(controller.uiState.value.feedbackSafetyBlocked)
+        assertFalse(fakeFgs.isRunning)
+
+        // 2. Offline DI audition works WITHOUT mic permission and WITHOUT FGS!
+        fakeFgs.permissionGranted = false
+        controller.setAuditionMode(ToneAuditionMode.BUILT_IN_JROCK)
+        assertEquals(ToneAuditionMode.BUILT_IN_JROCK, controller.uiState.value.auditionMode)
+        assertTrue(fakeEngine.running)
+        assertFalse("Offline audition must not request live input", fakeEngine.lastLiveInput)
+        assertFalse("Offline audition must not start mic FGS", fakeFgs.isRunning)
+
+        // Backgrounding suspends offline DI audition stream cleanly (§2.4 N3)
+        controller.setAppInForeground(false)
+        assertFalse(fakeEngine.running)
+        controller.setAppInForeground(true)
+        assertTrue(fakeEngine.running)
+
+        // 3. Plug in Audient iD14 MKII -> auto-recognizes interface + allows live monitor after permission grant
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "Audient iD14",
+            outputName = "Audient iD14",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            sampleRateHz = 48_000.0,
+            inputChannelCount = 2,
+            inputDeviceId = 10,
+            outputDeviceId = 11,
+        )
+        controller.refreshAudioRoute(autoRecognizeInterface = true)
+        assertEquals(AudioInterfacePreset.AUDIENT_ID14_MK2, controller.uiState.value.ioSettings.interfacePreset)
+
+        // Missing mic permission queues PendingMicAction.LIVE_MONITOR
+        controller.setLiveMonitor(true)
+        assertEquals(PendingMicAction.LIVE_MONITOR, controller.uiState.value.pendingPermissionAction)
+        assertFalse(controller.uiState.value.liveMonitorEnabled)
+
+        // Granting permission starts FGS + full-duplex AAudio stream
+        fakeFgs.permissionGranted = true
+        controller.onRecordAudioPermissionResult(granted = true)
+        assertNull(controller.uiState.value.pendingPermissionAction)
+        assertTrue(controller.uiState.value.liveMonitorEnabled)
+        assertTrue(fakeFgs.isRunning)
+        assertTrue(fakeEngine.running)
+        assertTrue(fakeEngine.lastLiveInput)
+
+        // 4. Hot-unplug USB interface -> immediately disengages with feedback safety guard + stops FGS
+        fakeRoute.currentSummary = AudioRouteSummary.DISCONNECTED
+        controller.onSystemAudioRouteChanged()
+        assertFalse(controller.uiState.value.liveMonitorEnabled)
+        assertTrue(controller.uiState.value.feedbackSafetyBlocked)
+        assertFalse(fakeFgs.isRunning)
+    }
+
+    @Test
+    fun sampleRateChangeForcesAssetAndDiAuditionReload() {
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "RØDE AI-1",
+            outputName = "RØDE AI-1",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            sampleRateHz = 44_100.0,
+            inputChannelCount = 2,
+            inputDeviceId = 20,
+            outputDeviceId = 21,
+        )
+        fakeEngine.streamSampleRate = 44_100
+        fakeFgs.permissionGranted = true
+        val ampLoadsBefore = fakeEngine.ampLoadCount
+        val diLoadsBefore = fakeEngine.auditionLoadCount
+
+        controller.refreshAudioRoute(autoRecognizeInterface = true)
+        assertEquals(AudioInterfacePreset.RODE_AI1, controller.uiState.value.ioSettings.interfacePreset)
+        controller.setLiveMonitor(true)
+
+        assertTrue("Sample rate change 48k->44.1k must force reload Amp NAM", fakeEngine.ampLoadCount > ampLoadsBefore)
+        assertTrue("Sample rate change 48k->44.1k must reload 4 DI loops", fakeEngine.auditionLoadCount >= diLoadsBefore + 4)
+    }
+
+    @Test
+    fun playbackBindingBpmDelaySyncArrangementsReloadAndDiagnosticsWork_P2_A4_A5() {
+        val track = MediaItem(
+            itemId = 777L,
+            documentUri = "content://doc/777",
+            rootId = 1L,
+            parentRelPath = "Rock",
+            fileName = "song.flac",
+            mimeType = "audio/flac",
+            isVideo = false,
+            sizeBytes = 1024L,
+            lastModified = 100L,
+            durationMs = 180_000L,
+            title = "Seishun Complex",
+            artist = "Kessoku Band",
+        )
+        fakePlayback.playbackSnapshot.value = PlaybackSnapshot(
+            currentItem = track,
+            positionMs = 0L,
+            durationMs = 180_000L,
+            isPlaying = true,
+        )
+        fakePlayback.practiceState.value = PracticeState(itemId = 777L, bpm = 150, bpmPrecise = 150.0)
+
+        // Bind playback port -> syncs currentTrackBpm + Delay BPM sync
+        controller.bindPlaybackPort(fakePlayback)
+        assertEquals(150.0, controller.uiState.value.currentTrackBpm!!, 0.01)
+        // J-Rock Rhythm uses DelaySubdivision.EIGHTH -> 60000/150 * 0.5 = 200ms
+        assertEquals(200.0f, fakeEngine.lastFloats[NativeAmpBridge.F_DELAY_TIME_MS], 0.1f)
+
+        // Split arrangement at playhead (40s) -> creates S1 [0..40s] & S2 [40s..180s] keyed by itemId.toString() ("777")
+        val created = controller.splitArrangementSectionAtPlayhead(overridePositionMs = 40_000L, overrideDurationMs = 180_000L)
+        assertNotNull(created)
+        val arr = controller.uiState.value.currentTrackArrangement!!
+        assertEquals("777", arr.trackId)
+        assertEquals(2, arr.sections.size)
+
+        // Assign J-Rock Solo to S2 and advance playhead into S2 -> auto-switches preset!
+        val soloPreset = TonePackCatalog.builtInPreset(TonePackCatalog.PRESET_JROCK_SOLO_ID)!!
+        controller.updateArrangementSectionPreset(arr.sections[1].id, soloPreset)
+        fakePlayback.playbackSnapshot.value = fakePlayback.playbackSnapshot.value.copy(positionMs = 50_000L)
+        assertEquals(TonePackCatalog.PRESET_JROCK_SOLO_ID, controller.uiState.value.editingPreset.id)
+
+        // External store mutation + reloadFromStore / reloadArrangementsFromStore (P2 + LAN callback)
+        val custom = store.duplicatePreset(soloPreset, "LAN Synced Lead")
+        controller.reloadFromStore(selectPresetId = custom.id)
+        assertEquals(custom.id, controller.uiState.value.editingPreset.id)
+
+        // Render telemetry flush + diagnosticsLines (P2)
+        fakeEngine.telemetryToDrain = NativeAmpRenderTelemetry.empty().copy(
+            callbackCount = 100L,
+            lastFrames = 64,
+            renderTotalNs = 25_000_000L,
+            renderMaxNs = 400_000L,
+            dspOptimized = true,
+            lifetimeCallbacks = 100L,
+        )
+        AppDiagLog.shared.clear()
+        val diagLines = controller.diagnosticsLines()
+        assertEquals(3, diagLines.size)
+        assertTrue(diagLines[0].startsWith("AudioRoute:"))
+        assertTrue(diagLines[1].startsWith("GuitarRig:"))
+        assertTrue(diagLines[2].startsWith("RenderPerf:"))
+        assertTrue(
+            "flushRenderTelemetryIfNeeded must emit AUDIO_PERF log",
+            AppDiagLog.shared.snapshotLast(10).any { it.contains("[AUDIO_PERF]") },
+        )
+
+        // Unbind & rebind playback port cleanly (Amendment A4)
+        controller.unbindPlaybackPort(fakePlayback)
+        controller.toggleBindPresetToCurrentTrack() // safe no-op when unbound
+        controller.bindPlaybackPort(fakePlayback)
+        controller.toggleBindPresetToCurrentTrack()
+        assertEquals(custom.id, fakePlayback.practiceState.value.tonePresetId)
+    }
+
+    @Test
+    fun presetSaveAsRevertExportAndInterchangeImportWorkEndToEnd() = runBlocking {
+        // Built-in preset cannot be saved in place, only Save As
+        controller.mutatePreset { it.copy(ampOutputDb = 4.5f) }
+        assertTrue(controller.uiState.value.hasUnsavedChanges)
+        assertFalse(controller.saveCurrentPreset())
+
+        assertTrue(controller.revertUnsavedChanges())
+        assertFalse(controller.uiState.value.hasUnsavedChanges)
+
+        val custom = controller.saveAsNewPreset("My Arena Tone")
+        assertFalse(custom.isBuiltIn)
+        controller.mutatePreset { it.copy(ampOutputDb = 3.5f) }
+        assertTrue(controller.saveCurrentPreset())
+        assertEquals(3.5f, store.preset(custom.id)!!.ampOutputDb, 0.01f)
+
+        // Export to cacheDir/exports/ and re-import via importInterchangeBytes
+        val exportsDir = File(tempDir, "exports")
+        val exportedFile = controller.exportPresetsToCacheFile(onlyCurrent = true, exportsDir = exportsDir)
+        assertNotNull(exportedFile)
+        assertTrue(exportedFile!!.name.endsWith(".playtone"))
+        val importedPresets = controller.importInterchangeBytes(exportedFile.readBytes(), emptyList())
+        assertTrue(importedPresets)
+    }
+
+    // MARK: - Fakes
+
+    private class FakeAmpEnginePort : AmpEnginePort {
+        override val isNativeAvailable: Boolean = true
+        var running = false
+        var disconnected = false
+        var lastLiveInput = false
+        var streamSampleRate = 48_000
+        var ampLoadCount = 0
+        var pedalLoadCount = 0
+        var irLoadCount = 0
+        var auditionLoadCount = 0
+        var lastBools = BooleanArray(NativeAmpBridge.BOOL_COUNT)
+        var lastInts = IntArray(NativeAmpBridge.INT_COUNT)
+        var lastFloats = FloatArray(NativeAmpBridge.FLOAT_COUNT)
+        var telemetryToDrain = NativeAmpRenderTelemetry.empty()
+
+        override fun prepare(sampleRate: Double, maxBlockSize: Int) {}
+        override fun reset() {}
+
+        override fun startAudioStream(
+            liveInput: Boolean,
+            inputDeviceId: Int,
+            outputDeviceId: Int,
+            bufferFrames: Int,
+            requestedInputChannels: Int,
+        ): NativeAudioStatus {
+            running = true
+            disconnected = false
+            lastLiveInput = liveInput
+            return getAudioStatus()
+        }
+
+        override fun stopAudioStream() {
+            running = false
+        }
+
+        override fun isAudioStreamRunning(): Boolean = running
+        override fun isAudioStreamDisconnected(): Boolean = disconnected
+
+        override fun getAudioStatus(): NativeAudioStatus = NativeAudioStatus(
+            running = running,
+            liveInput = lastLiveInput,
+            sampleRate = streamSampleRate,
+            inputChannels = if (lastLiveInput) 2 else 0,
+            inputBurstFrames = 64,
+            outputBurstFrames = 64,
+            inputBufferFrames = 128,
+            outputBufferFrames = 128,
+            inputSharingExclusive = true,
+            outputSharingExclusive = false,
+            inputLowLatency = true,
+            outputLowLatency = true,
+            inputPresetActual = 9,
+            inputXRuns = 0,
+            outputXRuns = 0,
+            ringUnderruns = 0,
+            ringOverruns = 0,
+            estimatedRoundTripLatencyMs = 4.2,
+            errorCode = 0,
+            errorMessage = "",
+        )
+
+        override fun updateParametersPacked(bools: BooleanArray, ints: IntArray, floats: FloatArray) {
+            lastBools = bools.copyOf()
+            lastInts = ints.copyOf()
+            lastFloats = floats.copyOf()
+        }
+
+        override fun loadAmpNamFile(path: String, stageCompensationDb: Float): NativeNamLoadResult {
+            ampLoadCount++
+            return NativeNamLoadResult(
+                NativeNamModelInfo("SlimmableContainer", "0.5.4", 48_000.0, true, 12.0, true, intArrayOf(16), 8000),
+                null,
+            )
+        }
+
+        override fun loadAmpNamJsonBytes(utf8Bytes: ByteArray, stageCompensationDb: Float): NativeNamLoadResult =
+            loadAmpNamFile("bytes", stageCompensationDb)
+
+        override fun clearAmpNam() {}
+
+        override fun loadPedalNamFile(path: String, stageCompensationDb: Float): NativeNamLoadResult {
+            pedalLoadCount++
+            return NativeNamLoadResult(
+                NativeNamModelInfo("SlimmableContainer", "0.5.4", 48_000.0, false, 0.0, true, intArrayOf(16), 4000),
+                null,
+            )
+        }
+
+        override fun loadPedalNamJsonBytes(utf8Bytes: ByteArray, stageCompensationDb: Float): NativeNamLoadResult =
+            loadPedalNamFile("bytes", stageCompensationDb)
+
+        override fun clearPedalNam() {}
+        override fun loadCabIrFile(path: String): String? { irLoadCount++; return null }
+        override fun loadCabIrWavBytes(wavBytes: ByteArray): String? { irLoadCount++; return null }
+        override fun loadCabIrSamples(samples: FloatArray): String? { irLoadCount++; return null }
+        override fun clearCabIr() {}
+        override fun loadAuditionSampleFile(sourceOrdinal: Int, path: String): String? { auditionLoadCount++; return null }
+        override fun loadAuditionSampleWavBytes(sourceOrdinal: Int, wavBytes: ByteArray): String? { auditionLoadCount++; return null }
+        override fun clearSpaceTails() {}
+        override fun collectGarbage() {}
+        override fun clearRecordedDI() {}
+        override fun readMeters(resetClip: Boolean): NativeAmpMeters = NativeAmpMeters.empty()
+        override fun computeTunerReading(): NativeTunerReading = NativeTunerReading.empty()
+        override fun drainRenderTelemetry(): NativeAmpRenderTelemetry {
+            val out = telemetryToDrain
+            telemetryToDrain = NativeAmpRenderTelemetry.empty().copy(lifetimeCallbacks = out.lifetimeCallbacks)
+            return out
+        }
+        override fun peekRenderTelemetry(): NativeAmpRenderTelemetry = telemetryToDrain
+        override fun resetRenderTelemetry() { telemetryToDrain = NativeAmpRenderTelemetry.empty() }
+        override fun processOffline(inL: FloatArray?, inR: FloatArray?, outL: FloatArray, outR: FloatArray, frameCount: Int) {}
+        override fun close() { running = false }
+    }
+
+    private class FakeAudioRouteMonitorPort : AudioRouteMonitorPort {
+        var currentSummary: AudioRouteSummary = AudioRouteSummary.DISCONNECTED
+        override fun queryRoute(status: NativeAudioStatus?): AudioRouteQueryResult =
+            AudioRouteQueryResult(currentSummary, null)
+
+        override fun startMonitoring(onRouteChanged: () -> Unit) {}
+        override fun stopMonitoring() {}
+    }
+
+    private class FakeGuitarFgsPort : GuitarFgsPort {
+        override var isRunning: Boolean = false
+        var permissionGranted: Boolean = false
+        override fun hasRecordAudioPermission(): Boolean = permissionGranted
+        override fun startIfAllowed(): Boolean {
+            if (!permissionGranted) return false
+            isRunning = true
+            return true
+        }
+        override fun stop() {
+            isRunning = false
+        }
+    }
+
+    private class FakeGuitarPlaybackPort : GuitarPlaybackPort {
+        override val playbackSnapshot = MutableStateFlow(PlaybackSnapshot())
+        override val practiceState = MutableStateFlow(PracticeState(itemId = -1L))
+        override val isPracticeModeActive = MutableStateFlow(false)
+        var lastSeekMs: Long? = null
+        var lastBackingVolume: Float? = null
+        var lastSyncedSections: List<SongToneSection> = emptyList()
+        var sectionsProvider: ((String) -> List<SongToneSection>)? = null
+
+        override fun seekTo(positionMs: Long) {
+            lastSeekMs = positionMs
+            playbackSnapshot.value = playbackSnapshot.value.copy(positionMs = positionMs)
+        }
+
+        override fun setTonePresetId(presetId: String?) {
+            practiceState.value = practiceState.value.copy(tonePresetId = presetId)
+        }
+
+        override fun setBackingVolume(gain: Float) {
+            lastBackingVolume = gain
+        }
+
+        override fun setPreferredAudioDevice(device: AudioDeviceInfo?) {}
+
+        override fun syncPracticeLoop(sections: List<SongToneSection>, positionMs: Long, durationMs: Long) {
+            lastSyncedSections = sections
+        }
+
+        override fun registerSectionsProvider(provider: ((trackId: String) -> List<SongToneSection>)?) {
+            sectionsProvider = provider
+        }
+    }
+}

@@ -272,6 +272,11 @@ class AppDiagLog(
         const val TAG_SCAN = "SCAN"
         const val TAG_LAN = "LAN"
         const val TAG_UPDATE = "UPDATE"
+        const val TAG_GUITAR = "GUITAR"
+        const val TAG_TONE = "TONE"
+        const val TAG_AUDIO_PERF = "AUDIO_PERF"
+        const val TAG_AUDIO_PERF_SPIKE = "AUDIO_PERF_SPIKE"
+        const val TAG_UI_HITCH = "UI_HITCH"
 
         private val TIMESTAMP_FORMATTER: DateTimeFormatter =
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSxxx")

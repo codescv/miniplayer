@@ -42,6 +42,10 @@ internal object SharedExoPlayerHolder {
         realTimeSonicProcessor.setStemMix(stemMix)
     }
 
+    fun updateBackingVolume(gain: Float) {
+        realTimeSonicProcessor.setBackingGain(gain)
+    }
+
     fun updateSeparatedStemsContext(
         cache: StemSeparatedTrackCache?,
         positionMsSupplier: (() -> Long)? = null,

@@ -432,6 +432,44 @@ class RealTimeSonicAudioProcessorTest {
         assertTrue("Expected ~60,000 output frames at 0.80x speed, got $outFrames", abs(outFrames - 60_000) < 3_500)
     }
 
+    @Test
+    fun backingGain_supportsZeroSilence_unityBitExactPassthrough_andSoftClipped150PercentBoost() {
+        val processor = RealTimeSonicAudioProcessor()
+        processor.configure(stereo48k)
+        processor.flush()
+
+        val inputShorts = ShortArray(1024) { i ->
+            (sin(2.0 * PI * 440.0 * (i / 2) / 48_000.0) * 12_000.0).roundToInt().toShort()
+        }
+
+        // 1. Gain == 1.0f -> bit-exact passthrough
+        processor.setBackingGain(1.0f)
+        processor.queueInput(shortsToNativeBuffer(inputShorts))
+        val unityOut = readShortsFromBuffer(processor.output)
+        assertArrayEquals(inputShorts, unityOut)
+
+        // 2. Gain == 0.0f -> exact silence
+        processor.setBackingGain(0.0f)
+        processor.queueInput(shortsToNativeBuffer(inputShorts))
+        val silentOut = readShortsFromBuffer(processor.output)
+        assertEquals(inputShorts.size, silentOut.size)
+        assertTrue("Expected exact silence at backingGain=0.0", silentOut.all { it.toInt() == 0 })
+
+        // 3. Gain == 1.5f on moderate signal -> ~1.5x boost
+        processor.setBackingGain(1.5f)
+        processor.queueInput(shortsToNativeBuffer(inputShorts))
+        val boostedOut = readShortsFromBuffer(processor.output)
+        val inPeak = inputShorts.maxOf { abs(it.toInt()) }
+        val outPeak = boostedOut.maxOf { abs(it.toInt()) }
+        assertTrue("Expected ~1.5x peak boost (in=$inPeak, out=$outPeak)", outPeak in (inPeak * 1.45).toInt()..(inPeak * 1.55).toInt())
+
+        // 4. Gain == 1.5f on hot full-scale signal -> soft-clipped cleanly without int16 wrap-around
+        val hotShorts = ShortArray(512) { 29_000 }
+        processor.queueInput(shortsToNativeBuffer(hotShorts))
+        val hotOut = readShortsFromBuffer(processor.output)
+        assertTrue("Hot 1.5x output must stay positive and bounded <= 32767", hotOut.all { it in 30_000..32_767 })
+    }
+
     private fun shortsToNativeBuffer(shorts: ShortArray): ByteBuffer {
         val buf = ByteBuffer.allocateDirect(shorts.size * 2).order(ByteOrder.nativeOrder())
         buf.asShortBuffer().put(shorts)

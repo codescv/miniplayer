@@ -554,6 +554,30 @@ enum class CasualRepeatMode {
     PLAY_ONCE,
 }
 
+enum class PracticeLoopMode {
+    OFF,
+    TRACK,
+    SECTION,
+    ;
+
+    fun resolved(hasMultipleSections: Boolean): PracticeLoopMode =
+        if (this == SECTION && !hasMultipleSections) OFF else this
+
+    fun next(hasMultipleSections: Boolean): PracticeLoopMode = when (resolved(hasMultipleSections)) {
+        OFF -> TRACK
+        TRACK -> if (hasMultipleSections) SECTION else OFF
+        SECTION -> OFF
+    }
+
+    companion object {
+        fun fromStoredValue(raw: String?): PracticeLoopMode = when (raw?.trim()?.uppercase(Locale.ROOT)) {
+            "TRACK" -> TRACK
+            "SECTION" -> SECTION
+            else -> OFF
+        }
+    }
+}
+
 data class PracticeState(
     val itemId: Long,
     val practiceSpeed: Float = 1.0f,
@@ -578,6 +602,8 @@ data class PracticeState(
     val beatsPerBar: Int = 4,
     val phraseOffsetBars: Int = 0,
     val beatGridSource: BeatGridSource = BeatGridSource.AUTO_LEGACY,
+    val tonePresetId: String? = null,
+    val practiceLoopMode: PracticeLoopMode = PracticeLoopMode.OFF,
 ) {
     /**
      * The effective fractional tempo. [bpm] stays the integer mirror (`bpmPrecise.roundToInt()`);
