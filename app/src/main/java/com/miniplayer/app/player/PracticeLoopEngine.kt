@@ -6,12 +6,15 @@ import com.miniplayer.app.core.model.BeatGridConfidence
 import com.miniplayer.app.core.model.BeatGridSource
 import com.miniplayer.app.core.model.CountInMode
 import com.miniplayer.app.core.model.PracticeBookmark
+import com.miniplayer.app.core.model.PracticeLoopMode
 import com.miniplayer.app.core.model.PracticeMath
 import com.miniplayer.app.core.model.PracticeState
 import com.miniplayer.app.core.model.SpeedTrainerConfig
 import com.miniplayer.app.core.model.StemMixConfig
 import com.miniplayer.app.core.model.StemType
 import com.miniplayer.app.core.model.VideoSeekMode
+import com.miniplayer.app.core.tone.SongToneArrangement
+import com.miniplayer.app.core.tone.SongToneSection
 import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -90,6 +93,14 @@ class PracticeLoopEngine(
     private val _activeBookmarkId = MutableStateFlow<Long?>(null)
     val activeBookmarkId: StateFlow<Long?> = _activeBookmarkId.asStateFlow()
 
+    /**
+     * Ephemeral loop bounds installed by 3-way [PracticeLoopMode] (`SECTION` / `TRACK`).
+     * NEVER persisted to [PracticeState.activeAMs] / [PracticeState.activeBMs] (Amendment A3).
+     */
+    private var ephemeralLoopBounds: Pair<Long, Long>? = null
+    private val _ephemeralLoopBounds = MutableStateFlow<Pair<Long, Long>?>(null)
+    val ephemeralLoopBoundsFlow: StateFlow<Pair<Long, Long>?> = _ephemeralLoopBounds.asStateFlow()
+
     private var currentIsVideo: Boolean = false
     private var clickSoundEnabled: Boolean = true
     private var pendingLoopSeekStartElapsedMs: Long? = null
@@ -108,15 +119,25 @@ class PracticeLoopEngine(
             }
         }
 
-    val abLoopOwnsRepeat: Boolean
+    /**
+     * Effective active loop region respecting Option (b) precedence:
+     * 1. `practiceLoopMode == SECTION` or `TRACK` -> [ephemeralLoopBounds] (manual A-B suspended, not erased).
+     * 2. `practiceLoopMode == OFF` -> manual A-B `[activeAMs, activeBMs]` when `loopEnabled`.
+     */
+    val effectiveLoopBounds: Pair<Long, Long>?
         get() {
+            if (!_isPracticeModeActive.value) return null
             val s = _practiceState.value
-            return _isPracticeModeActive.value &&
-                s.loopEnabled &&
-                s.activeAMs != null &&
-                s.activeBMs != null &&
-                s.activeBMs > s.activeAMs
+            if (s.practiceLoopMode != PracticeLoopMode.OFF) {
+                return ephemeralLoopBounds?.takeIf { it.second > it.first }
+            }
+            val a = s.activeAMs
+            val b = s.activeBMs
+            return if (s.loopEnabled && a != null && b != null && b > a) a to b else null
         }
+
+    val abLoopOwnsRepeat: Boolean
+        get() = effectiveLoopBounds != null
 
     fun setClickSoundEnabled(enabled: Boolean) {
         clickSoundEnabled = enabled
@@ -141,12 +162,15 @@ class PracticeLoopEngine(
         _usingFastVideoSeek.value = false
         _completedLoopCount.value = 0
         _speedTrainer.update { it.copy(enabled = false, currentLoopInStep = 0) }
+        ephemeralLoopBounds = null
+        _ephemeralLoopBounds.value = null
 
         val effectiveState = if (jumpBookmark != null) {
             state.copy(
                 activeAMs = jumpBookmark.aMs,
                 activeBMs = jumpBookmark.bMs,
                 loopEnabled = true,
+                practiceLoopMode = PracticeLoopMode.OFF,
                 practiceSpeed = jumpBookmark.savedSpeed?.let(PracticeMath::clampSpeed) ?: state.practiceSpeed,
             )
         } else {
@@ -190,9 +214,125 @@ class PracticeLoopEngine(
         }
     }
 
+    fun setTonePresetId(presetId: String?) {
+        val clean = presetId?.trim()?.takeIf { it.isNotEmpty() }
+        if (_practiceState.value.tonePresetId == clean) return
+        updatePracticeState { it.copy(tonePresetId = clean) }
+    }
+
+    /**
+     * Switches the 3-way Practice Loop Mode (`OFF` / `TRACK` / `SECTION`).
+     *
+     * Amendment A3 (Suspend, NOT Erase): when entering `SECTION` or `TRACK`, sets
+     * `loopEnabled = false` and installs [ephemeralLoopBounds], while preserving persisted
+     * `activeAMs` / `activeBMs` completely untouched.
+     */
+    fun setPracticeLoopMode(
+        mode: PracticeLoopMode,
+        sections: List<SongToneSection> = emptyList(),
+        positionMs: Long = port.currentPositionMs,
+        durationMs: Long = port.durationMs,
+    ) {
+        val resolved = mode.resolved(sections.size > 1)
+        metronome.cancel()
+        if (resolved == PracticeLoopMode.OFF) {
+            ephemeralLoopBounds = null
+            _ephemeralLoopBounds.value = null
+            updatePracticeState { it.copy(practiceLoopMode = PracticeLoopMode.OFF) }
+            syncLoopBoundaryMessage()
+            return
+        }
+
+        val nextBounds = resolveEphemeralBounds(resolved, sections, positionMs, durationMs)
+        ephemeralLoopBounds = nextBounds
+        _ephemeralLoopBounds.value = nextBounds
+        _completedLoopCount.value = 0
+        _speedTrainer.update { it.copy(currentLoopInStep = 0) }
+        updatePracticeState {
+            it.copy(
+                practiceLoopMode = resolved,
+                loopEnabled = false,
+            )
+        }
+        syncLoopBoundaryMessage()
+    }
+
+    fun cyclePracticeLoopMode(
+        sections: List<SongToneSection>,
+        positionMs: Long = port.currentPositionMs,
+        durationMs: Long = port.durationMs,
+    ) {
+        val nextMode = _practiceState.value.practiceLoopMode.next(sections.size > 1)
+        setPracticeLoopMode(nextMode, sections, positionMs, durationMs)
+    }
+
+    /**
+     * Synchronizes ephemeral loop bounds for `SECTION` or `TRACK` mode after a seek, track load,
+     * section split, or section merge. Merging back to `<= 1` section automatically downgrades
+     * `SECTION -> OFF` and clears [ephemeralLoopBounds]. Never mutates persisted `activeAMs`/`activeBMs`.
+     */
+    fun syncPracticeLoop(
+        sections: List<SongToneSection>,
+        positionMs: Long = port.currentPositionMs,
+        durationMs: Long = port.durationMs,
+    ) {
+        val current = _practiceState.value
+        val resolved = current.practiceLoopMode.resolved(sections.size > 1)
+        if (resolved != current.practiceLoopMode) {
+            ephemeralLoopBounds = null
+            _ephemeralLoopBounds.value = null
+            updatePracticeState { it.copy(practiceLoopMode = resolved) }
+            syncLoopBoundaryMessage()
+            return
+        }
+
+        when (resolved) {
+            PracticeLoopMode.OFF -> {
+                if (ephemeralLoopBounds != null) {
+                    ephemeralLoopBounds = null
+                    _ephemeralLoopBounds.value = null
+                    syncLoopBoundaryMessage()
+                }
+            }
+            PracticeLoopMode.TRACK, PracticeLoopMode.SECTION -> {
+                val nextBounds = resolveEphemeralBounds(resolved, sections, positionMs, durationMs)
+                val changed = nextBounds != ephemeralLoopBounds
+                ephemeralLoopBounds = nextBounds
+                _ephemeralLoopBounds.value = nextBounds
+                if (current.loopEnabled) {
+                    updatePracticeState { it.copy(loopEnabled = false) }
+                }
+                if (changed) {
+                    _completedLoopCount.value = 0
+                    _speedTrainer.update { it.copy(currentLoopInStep = 0) }
+                    syncLoopBoundaryMessage()
+                }
+            }
+        }
+    }
+
+    private fun resolveEphemeralBounds(
+        mode: PracticeLoopMode,
+        sections: List<SongToneSection>,
+        positionMs: Long,
+        durationMs: Long,
+    ): Pair<Long, Long>? = when (mode) {
+        PracticeLoopMode.OFF -> null
+        PracticeLoopMode.TRACK -> {
+            if (durationMs >= PracticeMath.MIN_LOOP_SPAN_MS) 0L to durationMs else null
+        }
+        PracticeLoopMode.SECTION -> {
+            val sec = SongToneArrangement.sectionForLooping(sections, positionMs, durationMs) ?: return null
+            val range = SongToneArrangement.resolvedRange(sec, sections, durationMs) ?: return null
+            PracticeMath.normalizeLoopPoints(range.first, range.last, durationMs)
+        }
+    }
+
     fun markPointA(atMs: Long = port.currentPositionMs) {
         metronome.cancel()
         _activeBookmarkId.value = null
+        ephemeralLoopBounds = null
+        _ephemeralLoopBounds.value = null
         val current = _practiceState.value
         val rawA = atMs.coerceAtLeast(0L)
         val safeA = if (_isPracticeModeActive.value && current.barSnapEnabled) {
@@ -205,6 +345,7 @@ class PracticeLoopEngine(
                 activeAMs = safeA,
                 activeBMs = null,
                 loopEnabled = false,
+                practiceLoopMode = PracticeLoopMode.OFF,
             )
         }
         syncLoopBoundaryMessage()
@@ -229,6 +370,8 @@ class PracticeLoopEngine(
         val normalized = PracticeMath.normalizeLoopPoints(candA, candB, dur) ?: return
         metronome.cancel()
         _activeBookmarkId.value = null
+        ephemeralLoopBounds = null
+        _ephemeralLoopBounds.value = null
         _completedLoopCount.value = 0
         _speedTrainer.update { it.copy(currentLoopInStep = 0) }
         updatePracticeState {
@@ -236,6 +379,7 @@ class PracticeLoopEngine(
                 activeAMs = normalized.first,
                 activeBMs = normalized.second,
                 loopEnabled = true,
+                practiceLoopMode = PracticeLoopMode.OFF,
             )
         }
         syncLoopBoundaryMessage()
@@ -258,10 +402,13 @@ class PracticeLoopEngine(
         val normalized = PracticeMath.normalizeLoopPoints(candA, candB, dur) ?: return
         metronome.cancel()
         _activeBookmarkId.value = null
+        ephemeralLoopBounds = null
+        _ephemeralLoopBounds.value = null
         val next = current.copy(
             activeAMs = normalized.first,
             activeBMs = normalized.second,
             loopEnabled = true,
+            practiceLoopMode = PracticeLoopMode.OFF,
         )
         _practiceState.value = next
         if (commitPersist) {
@@ -287,7 +434,9 @@ class PracticeLoopEngine(
 
         metronome.cancel()
         _activeBookmarkId.value = null
-        updatePracticeState { it.copy(activeAMs = nextA) }
+        ephemeralLoopBounds = null
+        _ephemeralLoopBounds.value = null
+        updatePracticeState { it.copy(activeAMs = nextA, practiceLoopMode = PracticeLoopMode.OFF) }
         syncLoopBoundaryMessage()
         onHapticEvent()
     }
@@ -303,7 +452,9 @@ class PracticeLoopEngine(
 
         metronome.cancel()
         _activeBookmarkId.value = null
-        updatePracticeState { it.copy(activeBMs = nextB) }
+        ephemeralLoopBounds = null
+        _ephemeralLoopBounds.value = null
+        updatePracticeState { it.copy(activeBMs = nextB, practiceLoopMode = PracticeLoopMode.OFF) }
         syncLoopBoundaryMessage()
         onHapticEvent()
 
@@ -322,7 +473,16 @@ class PracticeLoopEngine(
         )
         metronome.cancel()
         _speedTrainer.update { it.copy(currentLoopInStep = 0) }
-        updatePracticeState { it.copy(loopEnabled = nextEnabled) }
+        if (nextEnabled) {
+            ephemeralLoopBounds = null
+            _ephemeralLoopBounds.value = null
+        }
+        updatePracticeState {
+            it.copy(
+                loopEnabled = nextEnabled,
+                practiceLoopMode = if (nextEnabled) PracticeLoopMode.OFF else it.practiceLoopMode,
+            )
+        }
         syncLoopBoundaryMessage()
         if (nextEnabled && _isPracticeModeActive.value) {
             val pos = port.currentPositionMs
@@ -335,6 +495,8 @@ class PracticeLoopEngine(
     fun clearLoop() {
         metronome.cancel()
         _activeBookmarkId.value = null
+        ephemeralLoopBounds = null
+        _ephemeralLoopBounds.value = null
         _completedLoopCount.value = 0
         _speedTrainer.update { it.copy(enabled = false, currentLoopInStep = 0) }
         updatePracticeState {
@@ -342,6 +504,7 @@ class PracticeLoopEngine(
                 activeAMs = null,
                 activeBMs = null,
                 loopEnabled = false,
+                practiceLoopMode = PracticeLoopMode.OFF,
             )
         }
         syncLoopBoundaryMessage()
@@ -349,6 +512,14 @@ class PracticeLoopEngine(
 
     fun restartFromA() {
         val s = _practiceState.value
+        val activeBounds = effectiveLoopBounds
+        if (activeBounds != null) {
+            metronome.cancel()
+            _speedTrainer.update { it.copy(currentLoopInStep = 0) }
+            syncLoopBoundaryMessage()
+            triggerJumpToA(autoPlay = true)
+            return
+        }
         val aMs = s.activeAMs
         if (aMs == null) {
             metronome.cancel()
@@ -358,7 +529,9 @@ class PracticeLoopEngine(
         metronome.cancel()
         _speedTrainer.update { it.copy(currentLoopInStep = 0) }
         if (s.activeBMs != null && !s.loopEnabled) {
-            updatePracticeState { it.copy(loopEnabled = true) }
+            ephemeralLoopBounds = null
+            _ephemeralLoopBounds.value = null
+            updatePracticeState { it.copy(loopEnabled = true, practiceLoopMode = PracticeLoopMode.OFF) }
         }
         syncLoopBoundaryMessage()
         triggerJumpToA(autoPlay = true)
@@ -368,6 +541,8 @@ class PracticeLoopEngine(
         metronome.cancel()
         port.cancelBoundaryMessage()
         _activeBookmarkId.value = bookmark.bookmarkId
+        ephemeralLoopBounds = null
+        _ephemeralLoopBounds.value = null
         _completedLoopCount.value = 0
         _speedTrainer.update { it.copy(currentLoopInStep = 0) }
         updatePracticeState { state ->
@@ -375,6 +550,7 @@ class PracticeLoopEngine(
                 activeAMs = bookmark.aMs,
                 activeBMs = bookmark.bMs,
                 loopEnabled = true,
+                practiceLoopMode = PracticeLoopMode.OFF,
                 practiceSpeed = bookmark.savedSpeed?.let(PracticeMath::clampSpeed) ?: state.practiceSpeed,
             )
         }
@@ -387,11 +563,7 @@ class PracticeLoopEngine(
     }
 
     fun handlePreviousButtonTap(nowElapsedMs: Long = CountInMetronome.monotonicNowMs()): PreviousButtonOutcome {
-        val s = _practiceState.value
-        val hasActiveLoop = _isPracticeModeActive.value &&
-            s.loopEnabled &&
-            s.activeAMs != null &&
-            s.activeBMs != null
+        val hasActiveLoop = effectiveLoopBounds != null
 
         if (hasActiveLoop) {
             val prevTap = lastPrevTapElapsedMs
@@ -783,11 +955,8 @@ class PracticeLoopEngine(
     }
 
     internal fun onLoopBoundaryReached() {
-        val state = _practiceState.value
-        if (!_isPracticeModeActive.value || !state.loopEnabled) return
-        val aMs = state.activeAMs ?: return
-        val bMs = state.activeBMs ?: return
-        if (bMs <= aMs) return
+        val bounds = effectiveLoopBounds ?: return
+        if (bounds.second <= bounds.first) return
 
         _completedLoopCount.update { it + 1 }
         advanceSpeedTrainerIfEnabled()
@@ -819,7 +988,7 @@ class PracticeLoopEngine(
 
     private fun triggerJumpToA(autoPlay: Boolean) {
         val state = _practiceState.value
-        val aMs = state.activeAMs ?: return
+        val aMs = effectiveLoopBounds?.first ?: state.activeAMs ?: return
         val targetStartMs = if (state.preRollEnabled) {
             (aMs - PRE_ROLL_LEAD_MS).coerceAtLeast(0L)
         } else {
@@ -891,11 +1060,9 @@ class PracticeLoopEngine(
 
     private fun syncLoopBoundaryMessage() {
         port.cancelBoundaryMessage()
-        val s = _practiceState.value
-        val aMs = s.activeAMs
-        val bMs = s.activeBMs
-        if (_isPracticeModeActive.value && s.loopEnabled && aMs != null && bMs != null && bMs > aMs) {
-            port.scheduleBoundaryMessage(bMs) {
+        val bounds = effectiveLoopBounds
+        if (bounds != null && bounds.second > bounds.first) {
+            port.scheduleBoundaryMessage(bounds.second) {
                 onLoopBoundaryReached()
             }
         }

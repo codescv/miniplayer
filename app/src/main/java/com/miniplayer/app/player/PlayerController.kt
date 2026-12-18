@@ -2,6 +2,7 @@ package com.miniplayer.app.player
 
 import android.content.ComponentName
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -28,9 +29,11 @@ import com.miniplayer.app.core.model.CasualRepeatMode
 import com.miniplayer.app.core.model.MediaItem
 import com.miniplayer.app.core.model.PlayContext
 import com.miniplayer.app.core.model.PracticeBookmark
+import com.miniplayer.app.core.model.PracticeLoopMode
 import com.miniplayer.app.core.model.PracticeMath
 import com.miniplayer.app.core.model.PracticeState
 import com.miniplayer.app.core.model.StemMixConfig
+import com.miniplayer.app.core.tone.SongToneSection
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -95,6 +98,8 @@ class PlayerController(
     private var lastAppliedSpeed: Float = 1.0f
     private var lastAppliedPitch: Float = 1.0f
     private var consecutiveErrorRecoveryCount: Int = 0
+    @Volatile
+    private var sectionsProvider: ((trackId: String) -> List<SongToneSection>)? = null
 
     val metronome = CountInMetronome(mainScope)
     val waveformExtractor = WaveformExtractor(appContext)
@@ -307,6 +312,7 @@ class PlayerController(
             ) {
                 loopEngine.onExternalSeek()
                 updateSnapshotFromPlayer()
+                syncPracticeLoopForCurrentTrack(_snapshot.value.positionMs)
             }
         }
 
@@ -403,6 +409,7 @@ class PlayerController(
                             ) {
                                 loopEngine.applyAutoDetectedBeatGrid(cachedGrid, force = shouldForce)
                             }
+                            syncPracticeLoopForCurrentTrack(nextPosMs)
                             syncEffectiveRepeatModeOnPlayerThread()
                         }
                     }
@@ -534,6 +541,7 @@ class PlayerController(
                     jumpBookmark = targetBookmark,
                     autoTriggerInitialLoop = true,
                 )
+                syncPracticeLoopForCurrentTrack(initialStartPosMs)
                 loadWaveformFor(targetItem)
                 syncEffectiveRepeatModeOnPlayerThread()
 
@@ -633,6 +641,7 @@ class PlayerController(
     fun seekTo(positionMs: Long) {
         runOnPlayerThread {
             loopEngine.onUserManualSeek(positionMs)
+            syncPracticeLoopForCurrentTrack(positionMs.coerceAtLeast(0L))
         }
     }
 
@@ -641,7 +650,61 @@ class PlayerController(
             val dur = exoPlayer.duration.takeIf { it > 0L } ?: _snapshot.value.durationMs
             val next = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, dur.coerceAtLeast(0L))
             loopEngine.onUserManualSeek(next)
+            syncPracticeLoopForCurrentTrack(next)
         }
+    }
+
+    /** Adjusts backing track output volume (`0.0f..1.5f`) inside [RealTimeSonicAudioProcessor]. */
+    fun setBackingVolume(gain: Float) {
+        SharedExoPlayerHolder.updateBackingVolume(gain)
+    }
+
+    /** Routes Media3 backing track playback to the same USB audio interface as the live guitar rig. */
+    fun setPreferredAudioDevice(device: AudioDeviceInfo?) {
+        runOnPlayerThread {
+            runCatching { exoPlayer.setPreferredAudioDevice(device) }
+        }
+    }
+
+    fun registerSectionsProvider(provider: ((trackId: String) -> List<SongToneSection>)?) {
+        sectionsProvider = provider
+    }
+
+    fun syncPracticeLoop(sections: List<SongToneSection>, positionMs: Long, durationMs: Long) {
+        runOnPlayerThread {
+            val dur = durationMs.takeIf { it > 0L } ?: loopPort.durationMs
+            loopEngine.syncPracticeLoop(sections, positionMs, dur)
+            syncEffectiveRepeatModeOnPlayerThread()
+        }
+    }
+
+    fun setPracticeLoopMode(mode: PracticeLoopMode) {
+        runOnPlayerThread {
+            val item = _snapshot.value.currentItem
+            val sections = item?.let { sectionsProvider?.invoke(it.itemId.toString()) }.orEmpty()
+            val pos = loopPort.currentPositionMs
+            val dur = loopPort.durationMs
+            loopEngine.setPracticeLoopMode(mode, sections, pos, dur)
+            syncEffectiveRepeatModeOnPlayerThread()
+        }
+    }
+
+    fun cyclePracticeLoopMode() {
+        runOnPlayerThread {
+            val item = _snapshot.value.currentItem
+            val sections = item?.let { sectionsProvider?.invoke(it.itemId.toString()) }.orEmpty()
+            val pos = loopPort.currentPositionMs
+            val dur = loopPort.durationMs
+            loopEngine.cyclePracticeLoopMode(sections, pos, dur)
+            syncEffectiveRepeatModeOnPlayerThread()
+        }
+    }
+
+    private fun syncPracticeLoopForCurrentTrack(positionMs: Long) {
+        val item = _snapshot.value.currentItem ?: return
+        val sections = sectionsProvider?.invoke(item.itemId.toString()).orEmpty()
+        val dur = loopPort.durationMs.takeIf { it > 0L } ?: item.durationMs
+        loopEngine.syncPracticeLoop(sections, positionMs, dur)
     }
 
     fun toggleShuffle() {
@@ -668,6 +731,9 @@ class PlayerController(
         runOnPlayerThread {
             val next = !loopEngine.isPracticeModeActive.value
             loopEngine.setPracticeModeActive(next)
+            if (next) {
+                syncPracticeLoopForCurrentTrack(loopPort.currentPositionMs)
+            }
             syncEffectiveRepeatModeOnPlayerThread()
         }
     }
