@@ -152,10 +152,14 @@ class GuitarRigController(
     @Volatile private var activeStreamInputPreset: Int = 0
     @Volatile private var activeStreamInputPresetActual: Int = 0
     @Volatile private var activeStreamInputSessionId: Int = 0
+    @Volatile private var activeStreamOutputExclusive: Boolean = false
     private val streamOpGen = AtomicLong(0L)
     @Volatile private var streamRebuildPending: Boolean = false
     private var consecutiveHalClipPolls: Int = 0
     private var halAutoFallbackTriggered: Boolean = false
+    private var consecutiveHotUsbPolls: Int = 0
+    private var usbAutoPadApplied: Boolean = false
+    private var usbAutoPadDeviceId: Int = 0
     private var statusRefreshInFlight: Boolean = false
     @Volatile private var lastInputEffectsSummary: String = ""
     @Volatile private var lastRecordingConfigSummary: String = ""
@@ -236,6 +240,7 @@ class GuitarRigController(
                     ampEngine.stopAudioStream()
                     activeStreamLiveInput = null
                     activeStreamInputSessionId = 0
+                    activeStreamOutputExclusive = false
                 }
             }
         } else {
@@ -295,6 +300,26 @@ class GuitarRigController(
                 .distinctUntilChanged()
                 .collect { posMs ->
                     evaluateArrangement(posMs)
+                }
+        }
+        playbackJobs += scope.launch {
+            port.playbackSnapshot
+                .map { it.isPlaying }
+                .distinctUntilChanged()
+                .collect { playing ->
+                    // If the AAudio output stream is currently EXCLUSIVE, yield to SHARED
+                    // when a Practice Mode backing track starts playing so both mix cleanly.
+                    if (playing && activeStreamOutputExclusive && activeStreamLiveInput != null) {
+                        AppDiagLog.log(
+                            AppDiagLog.TAG_GUITAR,
+                            "exclusiveOutputYield backingPlay=true live=${activeStreamLiveInput}",
+                        )
+                        if (activeStreamLiveInput == true) {
+                            engageLiveStream(forceRebuild = true)
+                        } else {
+                            engageOfflineAuditionStream(forceRebuild = true)
+                        }
+                    }
                 }
         }
 
@@ -1286,6 +1311,8 @@ class GuitarRigController(
      */
     fun switchToCleanUsbInput() {
         consecutiveHalClipPolls = 0
+        consecutiveHotUsbPolls = 0
+        usbAutoPadApplied = false
         val alreadyGeneric = _uiState.value.ioSettings.inputPreset == AndroidInputPreset.GENERIC
         if (!alreadyGeneric) {
             streamRebuildPending = true
@@ -1329,7 +1356,8 @@ class GuitarRigController(
         val bufFrames = _uiState.value.ioSettings.bufferFrames
         val reqInCh = route.inputChannelCount.coerceIn(1, 16)
         val reqInPreset = _uiState.value.ioSettings.inputPreset.aaudioValue
-        val inputFlags = computeInputFlags(route)
+        val allowExclusiveOutput = !(playbackPort?.playbackSnapshot?.value?.isPlaying == true)
+        val inputFlags = computeInputFlags(route, allowExclusiveOutput = allowExclusiveOutput)
         val alreadyRunningSame = !forceRebuild &&
             activeStreamLiveInput == true &&
             ampEngine.isAudioStreamRunning() &&
@@ -1352,6 +1380,7 @@ class GuitarRigController(
             if (streamOpGen.get() != opGen) {
                 activeStreamLiveInput = null
                 activeStreamInputSessionId = 0
+                activeStreamOutputExclusive = false
                 return@withContext NativeAudioStatus.unavailable() to ""
             }
             val started = ampEngine.startAudioStream(
@@ -1372,6 +1401,7 @@ class GuitarRigController(
                 ampEngine.stopAudioStream()
                 activeStreamLiveInput = null
                 activeStreamInputSessionId = 0
+                activeStreamOutputExclusive = false
                 return@withContext NativeAudioStatus.unavailable() to ""
             }
             val fx = if (started.inputSessionId > 0) {
@@ -1394,17 +1424,24 @@ class GuitarRigController(
             activeStreamInputPreset = reqInPreset
             activeStreamInputPresetActual = status.inputPresetActual
             activeStreamInputSessionId = status.inputSessionId
+            activeStreamOutputExclusive = status.outputSharingExclusive
             consecutiveHalClipPolls = 0
             halAutoFallbackTriggered = false
+            consecutiveHotUsbPolls = 0
+            if (usbAutoPadDeviceId != route.inputDeviceId) {
+                usbAutoPadApplied = false
+                usbAutoPadDeviceId = route.inputDeviceId
+            }
             clearInputClipLatch()
             lastInputEffectsSummary = fxSummary
             AppDiagLog.log(
                 AppDiagLog.TAG_GUITAR,
                 "inputSession dev=${status.inputDeviceIdActual}(req=${route.inputDeviceId}) " +
-                    "sharing=${if (status.inputSharingExclusive) "EXCL" else "SHARED"} " +
-                    "mmap=in:${if (status.inputMMapUsed) 1 else 0},out:${if (status.outputMMapUsed) 1 else 0} " +
+                    "sharing=in:${if (status.inputSharingExclusive) "EXCL" else "SHARED"},out:${if (status.outputSharingExclusive) "EXCL" else "SHARED"} " +
+                    "mmap=in:${if (status.inputMMapUsed) 1 else 0},out:${if (status.outputMMapUsed) 1 else 0}(api=${if (status.mmapQuerySupported) 1 else 0}) " +
+                    "exclRc=in:${status.inputExclusiveResult},out:${status.outputExclusiveResult} " +
                     "preset=${status.inputPresetLabel}(req=${_uiState.value.ioSettings.inputPreset.wireName}) " +
-                    "fmt=${status.inputFormatLabel}(hw=${status.inputHardwareFormatLabel}) " +
+                    "fmt=in:${status.inputFormatLabel}(hw=${status.inputHardwareFormatLabel}),out:${status.outputFormatLabel}(hw=${status.outputHardwareFormatLabel}) " +
                     "buf=in:${status.inputBufferFrames},out:${status.outputBufferFrames} " +
                     "enc=[${route.inputEncodingsSummary.ifEmpty { "unknown" }}] " +
                     "unprocProp=${route.unprocessedInputSupported} flags=$inputFlags fx=($fxSummary)",
@@ -1426,9 +1463,16 @@ class GuitarRigController(
             refreshAudioRoute(autoRecognizeInterface = false, status = status)
             reloadAssetsIfSampleRateChanged(status.sampleRate.toDouble())
             startMeterLoopIfNeeded()
+            // Close the race where backing-track playback started while startAudioStream()
+            // was opening an EXCLUSIVE output stream: immediately yield to SHARED.
+            if (status.outputSharingExclusive && playbackPort?.playbackSnapshot?.value?.isPlaying == true) {
+                AppDiagLog.log(AppDiagLog.TAG_GUITAR, "backingTrackStartedMidOpen yieldExclusive->SHARED mode=live")
+                engageLiveStream(forceRebuild = true)
+            }
         } else {
             activeStreamLiveInput = null
             activeStreamInputSessionId = 0
+            activeStreamOutputExclusive = false
             fgsController.stop()
             _uiState.update { it.copy(liveMonitorEnabled = false, isRecordingDI = false) }
             pushDSPParams()
@@ -1438,11 +1482,14 @@ class GuitarRigController(
         }
     }
 
-    private suspend fun engageOfflineAuditionStream() {
+    private suspend fun engageOfflineAuditionStream(forceRebuild: Boolean = false) {
         if (!isAppInForeground) return
         val route = _uiState.value.routeSummary
         val bufFrames = _uiState.value.ioSettings.bufferFrames
-        val alreadyRunningSame = activeStreamLiveInput == false &&
+        val allowExclusiveOutput = !(playbackPort?.playbackSnapshot?.value?.isPlaying == true)
+        val inputFlags = computeInputFlags(route, allowExclusiveOutput = allowExclusiveOutput)
+        val alreadyRunningSame = !forceRebuild &&
+            activeStreamLiveInput == false &&
             ampEngine.isAudioStreamRunning() &&
             !ampEngine.isAudioStreamDisconnected() &&
             activeStreamOutputDeviceId == route.outputDeviceId
@@ -1458,6 +1505,7 @@ class GuitarRigController(
             if (streamOpGen.get() != opGen) {
                 activeStreamLiveInput = null
                 activeStreamInputSessionId = 0
+                activeStreamOutputExclusive = false
                 return@withContext NativeAudioStatus.unavailable()
             }
             ampEngine.startAudioStream(
@@ -1466,6 +1514,7 @@ class GuitarRigController(
                 outputDeviceId = route.outputDeviceId,
                 bufferFrames = bufFrames,
                 requestedInputChannels = 0,
+                inputFlags = inputFlags,
             )
         }
 
@@ -1478,12 +1527,18 @@ class GuitarRigController(
             activeStreamInputDeviceId = 0
             activeStreamOutputDeviceId = route.outputDeviceId
             activeStreamInputSessionId = 0
+            activeStreamOutputExclusive = status.outputSharingExclusive
             refreshAudioRoute(autoRecognizeInterface = false, status = status)
             reloadAssetsIfSampleRateChanged(status.sampleRate.toDouble())
             startMeterLoopIfNeeded()
+            if (status.outputSharingExclusive && playbackPort?.playbackSnapshot?.value?.isPlaying == true) {
+                AppDiagLog.log(AppDiagLog.TAG_GUITAR, "backingTrackStartedMidOpen yieldExclusive->SHARED mode=audition")
+                engageOfflineAuditionStream(forceRebuild = true)
+            }
         } else {
             activeStreamLiveInput = null
             activeStreamInputSessionId = 0
+            activeStreamOutputExclusive = false
             _uiState.update { it.copy(auditionMode = ToneAuditionMode.LIVE_INPUT) }
             pushDSPParams()
             if (status.errorMessage.isNotBlank()) {
@@ -1513,6 +1568,7 @@ class GuitarRigController(
             ampEngine.stopAudioStream()
             activeStreamLiveInput = null
             activeStreamInputSessionId = 0
+            activeStreamOutputExclusive = false
         }
     }
 
@@ -1595,6 +1651,12 @@ class GuitarRigController(
             }
         }
 
+        if (!newRoute.isUSBInterface) {
+            usbAutoPadApplied = false
+            usbAutoPadDeviceId = 0
+            consecutiveHotUsbPolls = 0
+        }
+
         // Teardown immediately on audioControlDispatcher when stream was running
         if (activeStreamLiveInput != null || disconnected) {
             streamOpGen.incrementAndGet()
@@ -1604,6 +1666,7 @@ class GuitarRigController(
                 ampEngine.stopAudioStream()
                 activeStreamLiveInput = null
                 activeStreamInputSessionId = 0
+                activeStreamOutputExclusive = false
             }
         }
 
@@ -1884,6 +1947,41 @@ class GuitarRigController(
             } else if (m.rawInputPeakLinear in 0.05f..0.85f) {
                 consecutiveHalClipPolls = 0
             }
+
+            // Smart Android USB headroom auto-trim: many OEM USB HALs (e.g. Qualcomm/Oplus
+            // hw=I16 capture) boost USB guitar DI by ~+18 dB and soft-limit at ~0.75 (-2.5 dBFS),
+            // slamming NAM models well above their -18..-12 dBFS guitar DI sweet spot without
+            // tripping the 0.935 UNPROCESSED brickwall detector. Auto-pad to -18 dB once per
+            // USB device session when sustained hot signal hits >= -5 dBFS post-trim peak &
+            // >= -17 dBFS raw RMS, never double-applying or fighting manual overrides.
+            if (!triggeredAutoFallback &&
+                !usbAutoPadApplied &&
+                s.ioSettings.inputGainDb <= 0.1f &&
+                s.ioSettings.inputGainDb > -12f
+            ) {
+                if (m.rawInputPeakLinear >= 0.56f &&
+                    m.inputPeakLinear >= 0.56f &&
+                    m.rawInputRmsLinear >= 0.14f
+                ) {
+                    consecutiveHotUsbPolls++
+                    if (consecutiveHotUsbPolls >= 4) {
+                        usbAutoPadApplied = true
+                        consecutiveHotUsbPolls = 0
+                        AppDiagLog.log(
+                            AppDiagLog.TAG_GUITAR,
+                            "usbHotInput autoTrim=-18.0dB preset=${NativeAudioStatus.presetLabel(activeStreamInputPresetActual)} " +
+                                "rawPk=${String.format(Locale.US, "%.3f", m.rawInputPeakLinear)} " +
+                                "rawRms=${String.format(Locale.US, "%.3f", m.rawInputRmsLinear)} " +
+                                "prevGainDb=${String.format(Locale.US, "%.1f", s.ioSettings.inputGainDb)}",
+                        )
+                        updateIOSettings { it.copy(inputGainDb = -18f) }
+                        clearInputClipLatch()
+                        emitNotice(ToneNotice.UsbHotInputAutoTrimApplied(-18))
+                    }
+                } else if (m.inputPeakLinear in 0.03f..0.45f) {
+                    consecutiveHotUsbPolls = 0
+                }
+            }
         }
         if (shouldPublishUI && !triggeredAutoFallback) {
             _telemetry.update {
@@ -2026,9 +2124,11 @@ class GuitarRigController(
                 "(ts=in:${String.format(Locale.US, "%.1f", status.measuredInputLatencyMs)},out:${String.format(Locale.US, "%.1f", status.measuredOutputLatencyMs)}) " +
                 "perfMode=${if (status.outputLowLatency) "LOW_LATENCY" else "NONE"} " +
                 "sharing=in:${if (status.inputSharingExclusive) "EXCL" else "SHARED"},out:${if (status.outputSharingExclusive) "EXCL" else "SHARED"} " +
-                "mmap=in:${if (status.inputMMapUsed) 1 else 0},out:${if (status.outputMMapUsed) 1 else 0} " +
+                "mmap=in:${if (status.inputMMapUsed) 1 else 0},out:${if (status.outputMMapUsed) 1 else 0}(api=${if (status.mmapQuerySupported) 1 else 0}) " +
+                "exclRc=in:${status.inputExclusiveResult},out:${status.outputExclusiveResult} " +
                 "inPreset=${status.inputPresetLabel}(req=${s.ioSettings.inputPreset.wireName}) " +
                 "inFmt=${status.inputFormatLabel}(hw=${status.inputHardwareFormatLabel}) " +
+                "outFmt=${status.outputFormatLabel}(hw=${status.outputHardwareFormatLabel}) " +
                 "inEnc=[${s.routeSummary.inputEncodingsSummary.ifEmpty { "--" }}] " +
                 "unprocProp=${s.routeSummary.unprocessedInputSupported} sid=${status.inputSessionId} " +
                 "adpf=${if (status.adpfActive) 1 else 0} " +
@@ -2466,7 +2566,10 @@ class GuitarRigController(
             return if (trimmed.length > 22) trimmed.take(21) + "…" else trimmed
         }
 
-        internal fun computeInputFlags(route: AudioRouteSummary): Int {
+        internal fun computeInputFlags(
+            route: AudioRouteSummary,
+            allowExclusiveOutput: Boolean = true,
+        ): Int {
             var flags = 0
             if (route.inputSupportsHighResPcm || (route.isUSBInterface && route.inputEncodingsSummary.isEmpty())) {
                 flags = flags or NativeAmpBridge.INPUT_FLAG_PREFER_HIGH_RES
@@ -2476,6 +2579,9 @@ class GuitarRigController(
             }
             if (route.isUSBInterface) {
                 flags = flags or NativeAmpBridge.INPUT_FLAG_USB_DEVICE
+            }
+            if (allowExclusiveOutput) {
+                flags = flags or NativeAmpBridge.INPUT_FLAG_ALLOW_EXCLUSIVE_OUTPUT
             }
             return flags
         }

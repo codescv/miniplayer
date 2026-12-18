@@ -883,6 +883,69 @@ void testPcmInputConvertersAllFormatsAndChannelLayouts() {
   CHECK(!deinterleaveInputToStereoFloat(InputSampleFormat::PcmFloat, fMono, -1, 2, 1, outL, outR));
 }
 
+void testPcmOutputEncodersAllFormatsAndChannelLayouts() {
+  const float inL[3] = {0.5f, -1.0f, 1.5f};   // 1.5f tests clamping
+  const float inR[3] = {-0.5f, 0.25f, -2.0f}; // -2.0f tests clamping
+
+  // 1. PCM_FLOAT stereo + mono + quad + dstFrameOffset
+  float fOut[12] = {};
+  CHECK(interleaveStereoFloatToOutput(InputSampleFormat::PcmFloat, inL, inR, 2, 2, fOut, 1));
+  CHECK(std::fabs(fOut[0]) < 1e-6f && std::fabs(fOut[1]) < 1e-6f);
+  CHECK(std::fabs(fOut[2] - 0.5f) < 1e-6f && std::fabs(fOut[3] - (-0.5f)) < 1e-6f);
+  CHECK(std::fabs(fOut[4] - (-1.0f)) < 1e-6f && std::fabs(fOut[5] - 0.25f) < 1e-6f);
+
+  float fMono[3] = {};
+  CHECK(interleaveStereoFloatToOutput(InputSampleFormat::PcmFloat, inL, inR, 2, 1, fMono, 0));
+  CHECK(std::fabs(fMono[0] - 0.0f) < 1e-6f && std::fabs(fMono[1] - (-0.375f)) < 1e-6f);
+
+  float fQuad[8] = {9, 9, 9, 9, 9, 9, 9, 9};
+  CHECK(interleaveStereoFloatToOutput(InputSampleFormat::PcmFloat, inL, inR, 2, 4, fQuad, 0));
+  CHECK(std::fabs(fQuad[0] - 0.5f) < 1e-6f && std::fabs(fQuad[1] - (-0.5f)) < 1e-6f);
+  CHECK(fQuad[2] == 0.0f && fQuad[3] == 0.0f && fQuad[6] == 0.0f && fQuad[7] == 0.0f);
+
+  // 2. PCM_I16 stereo + clamping
+  int16_t i16Out[6] = {};
+  CHECK(interleaveStereoFloatToOutput(InputSampleFormat::PcmI16, inL, inR, 3, 2, i16Out, 0));
+  CHECK(std::abs(i16Out[0] - 16384) <= 1 && std::abs(i16Out[1] - (-16384)) <= 1);
+  CHECK(i16Out[2] <= -32767 && std::abs(i16Out[3] - 8192) <= 1);
+  CHECK(i16Out[4] == 32767 && i16Out[5] <= -32767);
+
+  // 3. PCM_I24_PACKED stereo round-trip + clamping
+  uint8_t i24Out[18] = {};
+  CHECK(interleaveStereoFloatToOutput(InputSampleFormat::PcmI24Packed, inL, inR, 3, 2, i24Out, 0));
+  float rtL[3] = {}, rtR[3] = {};
+  CHECK(deinterleaveInputToStereoFloat(InputSampleFormat::PcmI24Packed, i24Out, 0, 3, 2, rtL, rtR));
+  CHECK(std::fabs(rtL[0] - 0.5f) < 1e-5f && std::fabs(rtR[0] - (-0.5f)) < 1e-5f);
+  CHECK(std::fabs(rtL[1] - (-1.0f)) < 1e-5f && std::fabs(rtR[1] - 0.25f) < 1e-5f);
+  CHECK(std::fabs(rtL[2] - 1.0f) < 1e-5f && std::fabs(rtR[2] - (-1.0f)) < 1e-5f);
+
+  // 4. PCM_I32 stereo round-trip + clamping
+  int32_t i32Out[6] = {};
+  CHECK(interleaveStereoFloatToOutput(InputSampleFormat::PcmI32, inL, inR, 3, 2, i32Out, 0));
+  CHECK(deinterleaveInputToStereoFloat(InputSampleFormat::PcmI32, i32Out, 0, 3, 2, rtL, rtR));
+  CHECK(std::fabs(rtL[0] - 0.5f) < 1e-5f && std::fabs(rtR[0] - (-0.5f)) < 1e-5f);
+  CHECK(std::fabs(rtL[2] - 1.0f) < 1e-5f && std::fabs(rtR[2] - (-1.0f)) < 1e-5f);
+
+  // 5. NaN / Inf inputs encode cleanly to 0 in integer PCM formats
+  const float nanIn[2] = {std::numeric_limits<float>::quiet_NaN(),
+                          std::numeric_limits<float>::infinity()};
+  int16_t nanI16[4] = {1, 1, 1, 1};
+  CHECK(interleaveStereoFloatToOutput(InputSampleFormat::PcmI16, nanIn, nanIn, 2, 2, nanI16, 0));
+  CHECK(nanI16[0] == 0 && nanI16[1] == 0 && nanI16[2] == 0 && nanI16[3] == 0);
+  uint8_t nanI24[12] = {};
+  CHECK(interleaveStereoFloatToOutput(InputSampleFormat::PcmI24Packed, nanIn, nanIn, 2, 2, nanI24, 0));
+  for (uint8_t b : nanI24) CHECK(b == 0);
+  int32_t nanI32[4] = {1, 1, 1, 1};
+  CHECK(interleaveStereoFloatToOutput(InputSampleFormat::PcmI32, nanIn, nanIn, 2, 2, nanI32, 0));
+  CHECK(nanI32[0] == 0 && nanI32[1] == 0 && nanI32[2] == 0 && nanI32[3] == 0);
+
+  // 6. Invalid args rejected safely
+  CHECK(!interleaveStereoFloatToOutput(InputSampleFormat::Unspecified, inL, inR, 2, 2, fOut, 0));
+  CHECK(!interleaveStereoFloatToOutput(InputSampleFormat::PcmFloat, inL, inR, 2, 2, nullptr, 0));
+  CHECK(!interleaveStereoFloatToOutput(InputSampleFormat::PcmFloat, inL, inR, 2, 2, fOut, -1));
+  CHECK(!interleaveStereoFloatToOutput(InputSampleFormat::PcmFloat, inL, inR, 0, 2, fOut, 0));
+}
+
 void testRawInputPeakTracksPreTrimSignal() {
   AmpSignalChain chain(48000.0, 256);
   AmpChainParams p;
@@ -935,7 +998,7 @@ void testFullDuplexPullDrainMismatchDriftAndUnderrun() {
   FullDuplexPullPolicy policy;
   policy.reset(/*inBurstFrames=*/240, /*outBurstFrames=*/192);
   CHECK(policy.cushionFrames() == 240);
-  CHECK(policy.maxBacklogFrames() == 544);
+  CHECK(policy.maxBacklogFrames() == 736);  // 240 + 192 + 240 + 64
 
   std::vector<float> fifo;
   size_t fifoReadPos = 0;
@@ -974,9 +1037,17 @@ void testFullDuplexPullDrainMismatchDriftAndUnderrun() {
   CHECK(availFn() == 0);
   CHECK(policy.phase() == FullDuplexPullPolicy::Phase::Cushion);
 
-  // Feed 1 input burst (240f) and run 2000 output callbacks (4ms each, 5ms input)
-  // with split FIFO wrap-around reads enabled!
+  // Only 1 input burst (240f) is NOT enough to survive the 5ms/4ms beat frequency
+  // (`startThreshold = 192 + 240 = 432`), so policy stays in Cushion instead of
+  // entering Running and immediately underrunning 4 ms later.
   splitReads = true;
+  pushFrames(240);
+  const auto rOneBurst = policy.pull(InputSampleFormat::PcmFloat, 1, raw.data(), 1024,
+                                     outL, outR, 192, readFn, availFn);
+  CHECK(rOneBurst == FullDuplexPullPolicy::PullOutcome::Priming);
+  CHECK(policy.phase() == FullDuplexPullPolicy::Phase::Cushion);
+
+  // Feed 2nd input burst (total 480f >= 432) and run 2000 output callbacks
   pushFrames(240);
   int64_t expectedSample = -1;
   int32_t maxObservedBacklog = 0;
@@ -993,7 +1064,6 @@ void testFullDuplexPullDrainMismatchDriftAndUnderrun() {
       ++expectedSample;
     }
     // Every 5 output callbacks (20 ms) equals 4 input bursts (4 * 240 = 960 = 5 * 192).
-    // Push 240f at t = 5, 10, 15, 20 ms -> after cb % 5 in {0, 1, 2, 4}.
     const int mod = cb % 5;
     if (mod == 0 || mod == 1 || mod == 2 || mod == 4) {
       pushFrames(240);
@@ -1001,12 +1071,52 @@ void testFullDuplexPullDrainMismatchDriftAndUnderrun() {
   }
   CHECK(policy.underrunCount() == 0);
   CHECK(policy.overrunCount() == 0);
-  CHECK(maxObservedBacklog <= 384);
+  CHECK(maxObservedBacklog <= 624);
 
-  // 2. Clock drift excess (> maxBacklogFrames_ = 544) trims cleanly while
+  // 1b. Exhaustive all-phase wall-clock simulation (5.0 ms USB input vs 4.0 ms FastMixer output)
+  //     across every 0.25 ms phase offset in [0.0, 4.0) ms: MUST achieve 0 underruns and 0 overruns.
+  for (int phaseStep = 0; phaseStep < 16; ++phaseStep) {
+    const double phaseMs = phaseStep * 0.25;
+    FullDuplexPullPolicy phPolicy;
+    phPolicy.reset(/*inBurstFrames=*/240, /*outBurstFrames=*/192);
+    fifo.clear();
+    fifoReadPos = 0;
+    nextSampleIdx = 0;
+    splitReads = true;
+    pushFrames(960);  // Startup Binder lag
+
+    double nextInMs = 5.0;
+    double nextOutMs = phaseMs;
+    int outCallbacks = 0;
+    while (outCallbacks < 500) {
+      if (nextInMs <= nextOutMs) {
+        pushFrames(240);
+        nextInMs += 5.0;
+      } else {
+        const auto res = phPolicy.pull(InputSampleFormat::PcmFloat, 1, raw.data(), 1024,
+                                       outL, outR, 192, readFn, availFn);
+        CHECK_MSG(res == FullDuplexPullPolicy::PullOutcome::Priming ||
+                      res == FullDuplexPullPolicy::PullOutcome::Ok,
+                  "phase=%.2fms cb=%d res=%d", phaseMs, outCallbacks, static_cast<int>(res));
+        nextOutMs += 4.0;
+        ++outCallbacks;
+      }
+    }
+    CHECK_MSG(phPolicy.underrunCount() == 0, "phase=%.2fms underruns=%u", phaseMs,
+              phPolicy.underrunCount());
+    CHECK_MSG(phPolicy.overrunCount() == 0, "phase=%.2fms overruns=%u", phaseMs,
+              phPolicy.overrunCount());
+    CHECK(phPolicy.phase() == FullDuplexPullPolicy::Phase::Running);
+  }
+
+  // 2. Clock drift excess (> effectiveMaxBacklog = 736) trims cleanly while
   //    preserving `cushionFrames_ + totalCallbackFrames` before the read so the
   //    very next callback STILL survives with 0 underruns even with no new push.
-  pushFrames(700);
+  fifo.clear();
+  fifoReadPos = 0;
+  nextSampleIdx = 0;
+  splitReads = true;
+  pushFrames(900);
   const auto rTrim = policy.pull(InputSampleFormat::PcmFloat, 1, raw.data(), 1024,
                                  outL, outR, 192, readFn, availFn);
   CHECK(rTrim == FullDuplexPullPolicy::PullOutcome::Ok);
@@ -1032,7 +1142,8 @@ void testFullDuplexPullDrainMismatchDriftAndUnderrun() {
                                     readFn, availFn) ==
           FullDuplexPullPolicy::PullOutcome::Priming);
     CHECK(availFn() == 0);
-    pushFrames(1536);
+    // startThreshold = max(1536, 1536 + 960) = 2496
+    pushFrames(2496);
     CHECK(largePolicy.beginCallback(1536, InputSampleFormat::PcmFloat, 1, raw.data(), 1024,
                                     readFn, availFn) ==
           FullDuplexPullPolicy::PullOutcome::Ok);
@@ -1099,6 +1210,8 @@ int main(int argc, char** argv) {
   runTest("Render telemetry record/drain/reset", testRenderTelemetryRecordsAndDrains);
   runTest("PCM input converters (FLOAT/I32/I24/I16 x mono/stereo/quad)",
           testPcmInputConvertersAllFormatsAndChannelLayouts);
+  runTest("PCM output encoders (FLOAT/I32/I24/I16 x mono/stereo/quad + clamp)",
+          testPcmOutputEncodersAllFormatsAndChannelLayouts);
   runTest("Raw input peak tracks pre-trim signal", testRawInputPeakTracksPreTrimSignal);
   runTest("FullDuplexPullPolicy drain/mismatch/drift/underrun",
           testFullDuplexPullDrainMismatchDriftAndUnderrun);

@@ -13,6 +13,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -325,7 +326,8 @@ class GuitarRigControllerTest {
         assertEquals(
             NativeAmpBridge.INPUT_FLAG_PREFER_HIGH_RES or
                 NativeAmpBridge.INPUT_FLAG_UNPROCESSED_UNSUPPORTED or
-                NativeAmpBridge.INPUT_FLAG_USB_DEVICE,
+                NativeAmpBridge.INPUT_FLAG_USB_DEVICE or
+                NativeAmpBridge.INPUT_FLAG_ALLOW_EXCLUSIVE_OUTPUT,
             fakeEngine.lastInputFlags,
         )
 
@@ -368,15 +370,31 @@ class GuitarRigControllerTest {
 
         // Verify computeInputFlags edge cases & AndroidInputEffectGuard formatting helpers
         assertEquals(
+            NativeAmpBridge.INPUT_FLAG_PREFER_HIGH_RES or
+                NativeAmpBridge.INPUT_FLAG_USB_DEVICE or
+                NativeAmpBridge.INPUT_FLAG_ALLOW_EXCLUSIVE_OUTPUT,
+            GuitarRigController.computeInputFlags(
+                AudioRouteSummary(isUSBInterface = true, inputSupportsHighResPcm = false, inputEncodingsSummary = "", unprocessedInputSupported = true),
+            ),
+        )
+        assertEquals(
             NativeAmpBridge.INPUT_FLAG_PREFER_HIGH_RES or NativeAmpBridge.INPUT_FLAG_USB_DEVICE,
             GuitarRigController.computeInputFlags(
                 AudioRouteSummary(isUSBInterface = true, inputSupportsHighResPcm = false, inputEncodingsSummary = "", unprocessedInputSupported = true),
+                allowExclusiveOutput = false,
+            ),
+        )
+        assertEquals(
+            NativeAmpBridge.INPUT_FLAG_ALLOW_EXCLUSIVE_OUTPUT,
+            GuitarRigController.computeInputFlags(
+                AudioRouteSummary(isUSBInterface = false, inputSupportsHighResPcm = false, inputEncodingsSummary = "I16", unprocessedInputSupported = true),
             ),
         )
         assertEquals(
             0,
             GuitarRigController.computeInputFlags(
                 AudioRouteSummary(isUSBInterface = false, inputSupportsHighResPcm = false, inputEncodingsSummary = "I16", unprocessedInputSupported = true),
+                allowExclusiveOutput = false,
             ),
         )
         assertEquals("UNPROC", AndroidInputEffectGuard.audioSourceLabel(9))
@@ -473,6 +491,119 @@ class GuitarRigControllerTest {
         assertEquals(AndroidInputPreset.GENERIC.aaudioValue, fakeEngine.lastRequestedInputPreset)
     }
 
+    @Test
+    fun smartUsbHotInputAutoTrimAppliesOnceAndRespectsManualOverride() {
+        fakeFgs.permissionGranted = true
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "USB-Audio - RODE AI-1",
+            outputName = "USB-Audio - RODE AI-1",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            inputDeviceId = 1181,
+            outputDeviceId = 1170,
+            inputChannelCount = 1,
+            inputSupportsHighResPcm = true,
+            unprocessedInputSupported = false,
+            inputEncodingsSummary = "I16",
+        )
+        controller.isMeterUIVisible = true
+        controller.updateIOSettings { it.copy(inputPreset = AndroidInputPreset.GENERIC, inputGainDb = 0f) }
+        controller.setLiveMonitor(true)
+
+        val notices = mutableListOf<ToneNotice>()
+        val collectJob = scope.launch { controller.notices.collect { notices.add(it) } }
+
+        // Normal unity-gain DI (-12 dBFS peak = 0.25, RMS = 0.08) must NOT trigger auto-trim.
+        fakeEngine.metersToReturn = NativeAmpMeters(
+            inputPeakLinear = 0.25f,
+            inputRmsLinear = 0.08f,
+            inputClipped = false,
+            outputPeakLinear = 0.30f,
+            outputRmsLinear = 0.12f,
+            limiterActive = false,
+            recordedDISeconds = 0f,
+            isRecordingDI = false,
+            rawInputPeakLinear = 0.25f,
+            rawInputRmsLinear = 0.08f,
+        )
+        repeat(5) { controller.pollMetersOnce() }
+        assertEquals(0f, controller.uiState.value.ioSettings.inputGainDb, 1e-4f)
+        assertTrue(notices.none { it is ToneNotice.UsbHotInputAutoTrimApplied })
+
+        // Sustained OEM-boosted USB signal (GENERIC soft-limited at 0.750 / -2.5 dBFS, RMS 0.35)
+        // triggers -18 dB auto-trim on the 4th poll.
+        fakeEngine.metersToReturn = NativeAmpMeters(
+            inputPeakLinear = 0.750f,
+            inputRmsLinear = 0.35f,
+            inputClipped = false,
+            outputPeakLinear = 0.70f,
+            outputRmsLinear = 0.40f,
+            limiterActive = false,
+            recordedDISeconds = 0f,
+            isRecordingDI = false,
+            rawInputPeakLinear = 0.750f,
+            rawInputRmsLinear = 0.35f,
+        )
+        // Must NOT trigger when user intentionally boosted positive input gain (+6 dB).
+        controller.updateIOSettings { it.copy(inputGainDb = 6f) }
+        repeat(5) { controller.pollMetersOnce() }
+        assertEquals(6f, controller.uiState.value.ioSettings.inputGainDb, 1e-4f)
+
+        // Reset back to 0 dB -> triggers on the 4th sustained poll.
+        controller.updateIOSettings { it.copy(inputGainDb = 0f) }
+        controller.pollMetersOnce()
+        controller.pollMetersOnce()
+        controller.pollMetersOnce()
+        assertEquals(0f, controller.uiState.value.ioSettings.inputGainDb, 1e-4f)
+        controller.pollMetersOnce()
+        assertEquals(-18f, controller.uiState.value.ioSettings.inputGainDb, 1e-4f)
+        assertEquals(-18f, fakeEngine.lastFloats[NativeAmpBridge.F_INPUT_GAIN_DB], 1e-4f)
+        assertTrue(notices.any { it == ToneNotice.UsbHotInputAutoTrimApplied(-18) })
+
+        // If the user explicitly raises inputGainDb back to 0 dB in the same USB session,
+        // auto-trim MUST NOT fight their manual override.
+        controller.updateIOSettings { it.copy(inputGainDb = 0f) }
+        repeat(5) { controller.pollMetersOnce() }
+        assertEquals(0f, controller.uiState.value.ioSettings.inputGainDb, 1e-4f)
+        collectJob.cancel()
+    }
+
+    @Test
+    fun exclusiveOutputYieldsToSharedWhenBackingTrackStarts() {
+        fakeFgs.permissionGranted = true
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "USB-Audio - RODE AI-1",
+            outputName = "USB-Audio - RODE AI-1",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            inputDeviceId = 1181,
+            outputDeviceId = 1170,
+            inputChannelCount = 1,
+        )
+        fakeEngine.outputSharingExclusiveToReturn = true
+        val playback = FakeGuitarPlaybackPort()
+        controller.bindPlaybackPort(playback)
+        controller.setLiveMonitor(true)
+
+        assertTrue(
+            "Exclusive output should be requested while backing track is paused",
+            (fakeEngine.lastInputFlags and NativeAmpBridge.INPUT_FLAG_ALLOW_EXCLUSIVE_OUTPUT) != 0,
+        )
+        assertEquals(1, fakeEngine.startStreamCount)
+
+        // Starting Practice Mode backing track forces an immediate rebuild without EXCLUSIVE flag.
+        fakeEngine.outputSharingExclusiveToReturn = false
+        playback.playbackSnapshot.value = PlaybackSnapshot(isPlaying = true)
+
+        assertEquals(2, fakeEngine.startStreamCount)
+        assertEquals(
+            0,
+            fakeEngine.lastInputFlags and NativeAmpBridge.INPUT_FLAG_ALLOW_EXCLUSIVE_OUTPUT,
+        )
+    }
+
     // MARK: - Fakes
 
     private class FakeAmpEnginePort : AmpEnginePort {
@@ -482,6 +613,8 @@ class GuitarRigControllerTest {
         var lastLiveInput = false
         var lastRequestedInputPreset = -1
         var lastInputFlags = -1
+        var startStreamCount = 0
+        var outputSharingExclusiveToReturn = false
         var streamSampleRate = 48_000
         var ampLoadCount = 0
         var pedalLoadCount = 0
@@ -510,6 +643,7 @@ class GuitarRigControllerTest {
             lastLiveInput = liveInput
             lastRequestedInputPreset = requestedInputPreset
             lastInputFlags = inputFlags
+            startStreamCount++
             return getAudioStatus()
         }
 
@@ -530,7 +664,7 @@ class GuitarRigControllerTest {
             inputBufferFrames = 128,
             outputBufferFrames = 128,
             inputSharingExclusive = true,
-            outputSharingExclusive = false,
+            outputSharingExclusive = outputSharingExclusiveToReturn,
             inputLowLatency = true,
             outputLowLatency = true,
             inputPresetActual = 9,

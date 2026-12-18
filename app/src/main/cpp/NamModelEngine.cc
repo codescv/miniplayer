@@ -6,7 +6,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <ios>
 #include <map>
 #include <memory>
@@ -371,29 +375,67 @@ class JsonParser {
 
 /// Computes C = alpha * A * B + beta * C (row-major).
 /// A: (M x K, lda), B: (K x N, ldb), C: (M x N, ldc).
+/// Optional `initBias` (length >= M): when non-null and `beta == 0.0f`,
+/// initializes each output row `m` with `initBias[m]` before accumulating.
 inline void sgemmRowMajor(int M, int N, int K, float alpha,
                           std::span<const float> A, int lda,
                           std::span<const float> B, int ldb, float beta,
-                          std::span<float> C, int ldc) {
+                          std::span<float> C, int ldc,
+                          const float* initBias = nullptr) {
   if (M <= 0 || N <= 0 || K <= 0) return;
-  // 4-row register-blocked row-major SGEMM. Loading `bRow[n]` once across 4
-  // output rows cuts B-matrix memory traffic by 4x and lets Clang -O3 emit
-  // 4 independent ARM64 NEON / x86 SIMD FMA chains without aliasing hazards.
   const float* __restrict aBase = A.data();
   const float* __restrict bBase = B.data();
   float* __restrict cBase = C.data();
+
+  // Outer-product / 4-row streaming microkernel: streams each B row `bRow[0..N)`
+  // contiguously through SIMD FMAs into 4 contiguous C rows (`c0..c3`), keeping
+  // L1 prefetching 100% linear and avoiding register spills on both x86 SSE and
+  // ARM64 NEON.
   int m = 0;
   for (; m + 3 < M; m += 4) {
     float* __restrict c0 = cBase + static_cast<size_t>(m) * ldc;
     float* __restrict c1 = cBase + static_cast<size_t>(m + 1) * ldc;
     float* __restrict c2 = cBase + static_cast<size_t>(m + 2) * ldc;
     float* __restrict c3 = cBase + static_cast<size_t>(m + 3) * ldc;
+    const float* __restrict a0 = aBase + static_cast<size_t>(m) * lda;
+    const float* __restrict a1 = aBase + static_cast<size_t>(m + 1) * lda;
+    const float* __restrict a2 = aBase + static_cast<size_t>(m + 2) * lda;
+    const float* __restrict a3 = aBase + static_cast<size_t>(m + 3) * lda;
+
+    int kStart = 0;
     if (beta == 0.0f) {
-      for (int n = 0; n < N; ++n) {
-        c0[n] = 0.0f;
-        c1[n] = 0.0f;
-        c2[n] = 0.0f;
-        c3[n] = 0.0f;
+      if (initBias != nullptr) {
+        const float b0 = initBias[m];
+        const float b1 = initBias[m + 1];
+        const float b2 = initBias[m + 2];
+        const float b3 = initBias[m + 3];
+        const float a00 = alpha * a0[0];
+        const float a10 = alpha * a1[0];
+        const float a20 = alpha * a2[0];
+        const float a30 = alpha * a3[0];
+        const float* __restrict bRow = bBase;
+        for (int n = 0; n < N; ++n) {
+          const float bv = bRow[n];
+          c0[n] = b0 + a00 * bv;
+          c1[n] = b1 + a10 * bv;
+          c2[n] = b2 + a20 * bv;
+          c3[n] = b3 + a30 * bv;
+        }
+        kStart = 1;
+      } else {
+        const float a00 = alpha * a0[0];
+        const float a10 = alpha * a1[0];
+        const float a20 = alpha * a2[0];
+        const float a30 = alpha * a3[0];
+        const float* __restrict bRow = bBase;
+        for (int n = 0; n < N; ++n) {
+          const float bv = bRow[n];
+          c0[n] = a00 * bv;
+          c1[n] = a10 * bv;
+          c2[n] = a20 * bv;
+          c3[n] = a30 * bv;
+        }
+        kStart = 1;
       }
     } else if (beta != 1.0f) {
       for (int n = 0; n < N; ++n) {
@@ -403,38 +445,120 @@ inline void sgemmRowMajor(int M, int N, int K, float alpha,
         c3[n] *= beta;
       }
     }
-    const float* __restrict a0 = aBase + static_cast<size_t>(m) * lda;
-    const float* __restrict a1 = aBase + static_cast<size_t>(m + 1) * lda;
-    const float* __restrict a2 = aBase + static_cast<size_t>(m + 2) * lda;
-    const float* __restrict a3 = aBase + static_cast<size_t>(m + 3) * lda;
-    for (int k = 0; k < K; ++k) {
+
+    int k = kStart;
+#if defined(__aarch64__)
+    // ARM64 NEON 4x4 streaming microkernel: 4 output rows x 4 input channels
+    // per pass (4 accumulators + 4 input vectors + 4 weight vectors = 12/32
+    // NEON registers, zero spills, linear L1 prefetch, 4x fewer C RMWs).
+    for (; k + 3 < K; k += 4) {
+      const float* __restrict b0 = bBase + static_cast<size_t>(k) * ldb;
+      const float* __restrict b1 = bBase + static_cast<size_t>(k + 1) * ldb;
+      const float* __restrict b2 = bBase + static_cast<size_t>(k + 2) * ldb;
+      const float* __restrict b3 = bBase + static_cast<size_t>(k + 3) * ldb;
+      const float32x4_t va = vdupq_n_f32(alpha);
+      const float32x4_t w0 = vmulq_f32(vld1q_f32(a0 + k), va);
+      const float32x4_t w1 = vmulq_f32(vld1q_f32(a1 + k), va);
+      const float32x4_t w2 = vmulq_f32(vld1q_f32(a2 + k), va);
+      const float32x4_t w3 = vmulq_f32(vld1q_f32(a3 + k), va);
+      int n = 0;
+      for (; n + 3 < N; n += 4) {
+        float32x4_t r0 = vld1q_f32(c0 + n);
+        float32x4_t r1 = vld1q_f32(c1 + n);
+        float32x4_t r2 = vld1q_f32(c2 + n);
+        float32x4_t r3 = vld1q_f32(c3 + n);
+        const float32x4_t v0 = vld1q_f32(b0 + n);
+        const float32x4_t v1 = vld1q_f32(b1 + n);
+        const float32x4_t v2 = vld1q_f32(b2 + n);
+        const float32x4_t v3 = vld1q_f32(b3 + n);
+        r0 = vfmaq_laneq_f32(r0, v0, w0, 0);
+        r1 = vfmaq_laneq_f32(r1, v0, w1, 0);
+        r2 = vfmaq_laneq_f32(r2, v0, w2, 0);
+        r3 = vfmaq_laneq_f32(r3, v0, w3, 0);
+        r0 = vfmaq_laneq_f32(r0, v1, w0, 1);
+        r1 = vfmaq_laneq_f32(r1, v1, w1, 1);
+        r2 = vfmaq_laneq_f32(r2, v1, w2, 1);
+        r3 = vfmaq_laneq_f32(r3, v1, w3, 1);
+        r0 = vfmaq_laneq_f32(r0, v2, w0, 2);
+        r1 = vfmaq_laneq_f32(r1, v2, w1, 2);
+        r2 = vfmaq_laneq_f32(r2, v2, w2, 2);
+        r3 = vfmaq_laneq_f32(r3, v2, w3, 2);
+        r0 = vfmaq_laneq_f32(r0, v3, w0, 3);
+        r1 = vfmaq_laneq_f32(r1, v3, w1, 3);
+        r2 = vfmaq_laneq_f32(r2, v3, w2, 3);
+        r3 = vfmaq_laneq_f32(r3, v3, w3, 3);
+        vst1q_f32(c0 + n, r0);
+        vst1q_f32(c1 + n, r1);
+        vst1q_f32(c2 + n, r2);
+        vst1q_f32(c3 + n, r3);
+      }
+      for (; n < N; ++n) {
+        const float s0 = b0[n], s1 = b1[n], s2 = b2[n], s3 = b3[n];
+        c0[n] += alpha * (a0[k]*s0 + a0[k+1]*s1 + a0[k+2]*s2 + a0[k+3]*s3);
+        c1[n] += alpha * (a1[k]*s0 + a1[k+1]*s1 + a1[k+2]*s2 + a1[k+3]*s3);
+        c2[n] += alpha * (a2[k]*s0 + a2[k+1]*s1 + a2[k+2]*s2 + a2[k+3]*s3);
+        c3[n] += alpha * (a3[k]*s0 + a3[k+1]*s1 + a3[k+2]*s2 + a3[k+3]*s3);
+      }
+    }
+#endif
+    // Unroll K by 2 so C is read/written half as often per block while staying
+    // comfortably inside 16 SIMD registers (verified fastest on x86_64 & ARMv7).
+    for (; k + 1 < K; k += 2) {
+      const float a0k0 = alpha * a0[k];
+      const float a1k0 = alpha * a1[k];
+      const float a2k0 = alpha * a2[k];
+      const float a3k0 = alpha * a3[k];
+      const float a0k1 = alpha * a0[k + 1];
+      const float a1k1 = alpha * a1[k + 1];
+      const float a2k1 = alpha * a2[k + 1];
+      const float a3k1 = alpha * a3[k + 1];
+      const float* __restrict bRow0 = bBase + static_cast<size_t>(k) * ldb;
+      const float* __restrict bRow1 = bBase + static_cast<size_t>(k + 1) * ldb;
+      for (int n = 0; n < N; ++n) {
+        const float bv0 = bRow0[n];
+        const float bv1 = bRow1[n];
+        c0[n] += a0k0 * bv0 + a0k1 * bv1;
+        c1[n] += a1k0 * bv0 + a1k1 * bv1;
+        c2[n] += a2k0 * bv0 + a2k1 * bv1;
+        c3[n] += a3k0 * bv0 + a3k1 * bv1;
+      }
+    }
+    for (; k < K; ++k) {
       const float a0k = alpha * a0[k];
       const float a1k = alpha * a1[k];
       const float a2k = alpha * a2[k];
       const float a3k = alpha * a3[k];
       const float* __restrict bRow = bBase + static_cast<size_t>(k) * ldb;
       for (int n = 0; n < N; ++n) {
-        const float b = bRow[n];
-        c0[n] += a0k * b;
-        c1[n] += a1k * b;
-        c2[n] += a2k * b;
-        c3[n] += a3k * b;
+        const float bv = bRow[n];
+        c0[n] += a0k * bv;
+        c1[n] += a1k * bv;
+        c2[n] += a2k * bv;
+        c3[n] += a3k * bv;
       }
     }
   }
   for (; m < M; ++m) {
     float* __restrict cRow = cBase + static_cast<size_t>(m) * ldc;
-    if (beta == 0.0f) {
-      for (int n = 0; n < N; ++n) cRow[n] = 0.0f;
-    } else if (beta != 1.0f) {
-      for (int n = 0; n < N; ++n) cRow[n] *= beta;
-    }
     const float* __restrict aRow = aBase + static_cast<size_t>(m) * lda;
-    for (int k = 0; k < K; ++k) {
-      const float aik = alpha * aRow[k];
-      const float* __restrict bRow = bBase + static_cast<size_t>(k) * ldb;
-      for (int n = 0; n < N; ++n) {
-        cRow[n] += aik * bRow[n];
+    if (beta == 0.0f) {
+      const float bInit = initBias ? initBias[m] : 0.0f;
+      const float a00 = alpha * aRow[0];
+      const float* __restrict bRow = bBase;
+      for (int n = 0; n < N; ++n) cRow[n] = bInit + a00 * bRow[n];
+      for (int k = 1; k < K; ++k) {
+        const float aik = alpha * aRow[k];
+        const float* __restrict bR = bBase + static_cast<size_t>(k) * ldb;
+        for (int n = 0; n < N; ++n) cRow[n] += aik * bR[n];
+      }
+    } else {
+      if (beta != 1.0f) {
+        for (int n = 0; n < N; ++n) cRow[n] *= beta;
+      }
+      for (int k = 0; k < K; ++k) {
+        const float aik = alpha * aRow[k];
+        const float* __restrict bR = bBase + static_cast<size_t>(k) * ldb;
+        for (int n = 0; n < N; ++n) cRow[n] += aik * bR[n];
       }
     }
   }
@@ -647,20 +771,32 @@ void applyActivation(const ActivationSpec& spec, std::span<float> data,
       }
       return;
     case ActType::ReLU:
-      for (int c = 0; c < channels; ++c) {
-        const std::span<float> row =
-            data.subspan(static_cast<size_t>(c) * stride, frames);
-        for (int n = 0; n < frames; ++n) row[n] = row[n] > 0.0f ? row[n] : 0.0f;
+      if (stride == frames) {
+        float* __restrict p = data.data();
+        const int total = channels * frames;
+        for (int i = 0; i < total; ++i) p[i] = p[i] > 0.0f ? p[i] : 0.0f;
+      } else {
+        for (int c = 0; c < channels; ++c) {
+          float* __restrict row = data.data() + static_cast<size_t>(c) * stride;
+          for (int n = 0; n < frames; ++n) row[n] = row[n] > 0.0f ? row[n] : 0.0f;
+        }
       }
       return;
-    case ActType::LeakyReLU:
-      for (int c = 0; c < channels; ++c) {
-        const std::span<float> row =
-            data.subspan(static_cast<size_t>(c) * stride, frames);
-        for (int n = 0; n < frames; ++n)
-          row[n] = row[n] > 0.0f ? row[n] : row[n] * spec.negativeSlope;
+    case ActType::LeakyReLU: {
+      const float slope = spec.negativeSlope;
+      if (stride == frames) {
+        float* __restrict p = data.data();
+        const int total = channels * frames;
+        for (int i = 0; i < total; ++i) p[i] = p[i] > 0.0f ? p[i] : p[i] * slope;
+      } else {
+        for (int c = 0; c < channels; ++c) {
+          float* __restrict row = data.data() + static_cast<size_t>(c) * stride;
+          for (int n = 0; n < frames; ++n)
+            row[n] = row[n] > 0.0f ? row[n] : row[n] * slope;
+        }
       }
       return;
+    }
     case ActType::PReLU:
       for (int c = 0; c < channels; ++c) {
         float slope = (!spec.preluSlopes.empty())
@@ -728,12 +864,14 @@ struct CausalConv1d {
   int histLen = 0;
   int maxBlock = 0;
   int stateStride = 0;
+  int writePos = 0;
 
   // Weights reorganized per tap k in [0..kernelSize):
   // tapWeights[k] has shape [outChannels, inChannels / groups] row-major.
   std::vector<std::vector<float>> tapWeights;
   std::vector<float> bias;
-  // Sliding causal buffer: [inChannels, histLen + maxBlock].
+  // Sliding causal buffer with slack space to amortize compaction:
+  // [inChannels, stateStride], where stateStride = histLen + slack.
   std::vector<float> state;
 
   bool init(int inCh, int outCh, int kSize, int dil, int grp, bool biasFlag,
@@ -753,7 +891,9 @@ struct CausalConv1d {
     hasBias = biasFlag;
     histLen = static_cast<int>(histLen64);
     maxBlock = maxBlk;
-    stateStride = histLen + maxBlock;
+    const int slack = (histLen > 0) ? (maxBlock + 512) : maxBlock;
+    stateStride = histLen + slack;
+    writePos = histLen;
 
     const int inPerGroup = inChannels / groups;
     const size_t numW =
@@ -788,7 +928,10 @@ struct CausalConv1d {
     return true;
   }
 
-  void reset() { std::fill(state.begin(), state.end(), 0.0f); }
+  void reset() {
+    std::fill(state.begin(), state.end(), 0.0f);
+    writePos = histLen;
+  }
 
   /// Evaluates causal conv on `inData` [activeIn, frames] (row stride
   /// `inStride`) into `outData` [activeOut, frames] (row stride `outStride`).
@@ -802,6 +945,60 @@ struct CausalConv1d {
         activeIn > 0 ? std::min(activeIn, inChannels) : inChannels;
     const int useOut =
         activeOut > 0 ? std::min(activeOut, outChannels) : outChannels;
+
+    // Fast path for kernelSize == 1, groups == 1, non-paired, !accumulate:
+    // fuses bias initialization into register-blocked SGEMM (single write to C).
+    if (kernelSize == 1 && groups == 1 && !(pairedOut && useOut < outChannels) &&
+        !accumulate) {
+      const std::span<const float> w(tapWeights[0]);
+      sgemmRowMajor(useOut, frames, useIn, 1.0f, w, inChannels, inData,
+                    inStride, 0.0f, outData, outStride,
+                    hasBias ? bias.data() : nullptr);
+      return;
+    }
+
+    // Fast path for multi-tap causal conv with groups == 1 and non-paired out:
+    // uses slack-amortized history buffer + linear cache-friendly streaming
+    // SGEMM (fusing bias into tap 0, unrolling K by 2 so C traffic is halved
+    // without breaking sequential L1 prefetching).
+    if (kernelSize > 1 && groups == 1 && !(pairedOut && useOut < outChannels)) {
+      if (writePos + frames > stateStride) {
+        const int shiftSrc = writePos - histLen;
+        for (int c = 0; c < inChannels; ++c) {
+          float* row = state.data() + static_cast<size_t>(c) * stateStride;
+          std::memmove(row, row + shiftSrc,
+                       static_cast<size_t>(histLen) * sizeof(float));
+        }
+        writePos = histLen;
+      }
+      for (int c = 0; c < useIn; ++c) {
+        std::memcpy(state.data() + static_cast<size_t>(c) * stateStride +
+                        writePos,
+                    inData.data() + static_cast<size_t>(c) * inStride,
+                    static_cast<size_t>(frames) * sizeof(float));
+      }
+
+      const std::span<const float> stateConst(state);
+      const float* biasPtr = hasBias ? bias.data() : nullptr;
+      if (accumulate && biasPtr != nullptr) {
+        for (int o = 0; o < useOut; ++o) {
+          float* __restrict r = outData.data() + static_cast<size_t>(o) * outStride;
+          const float b = biasPtr[o];
+          for (int n = 0; n < frames; ++n) r[n] += b;
+        }
+      }
+      for (int tap = 0; tap < kernelSize; ++tap) {
+        const int tapOff = writePos - (kernelSize - 1 - tap) * dilation;
+        const std::span<const float> w(tapWeights[tap]);
+        const bool firstOverwrite = (tap == 0 && !accumulate);
+        sgemmRowMajor(useOut, frames, useIn, 1.0f, w, inChannels,
+                      stateConst.subspan(tapOff), stateStride,
+                      firstOverwrite ? 0.0f : 1.0f, outData, outStride,
+                      firstOverwrite ? biasPtr : nullptr);
+      }
+      writePos += frames;
+      return;
+    }
 
     // Initialize output with bias (or zero) if not accumulating.
     if (!accumulate) {
@@ -890,19 +1087,27 @@ struct CausalConv1d {
       return;
     }
 
-    // Kernel size > 1: copy current input block after history.
-    const std::span<float> stateSpan(state);
+    // General multi-tap path (grouped or paired-slimmable) with slack history.
+    if (writePos + frames > stateStride) {
+      const int shiftSrc = writePos - histLen;
+      for (int c = 0; c < inChannels; ++c) {
+        float* row = state.data() + static_cast<size_t>(c) * stateStride;
+        std::memmove(row, row + shiftSrc,
+                     static_cast<size_t>(histLen) * sizeof(float));
+      }
+      writePos = histLen;
+    }
     for (int c = 0; c < useIn; ++c) {
-      std::copy_n(
-          inData.subspan(static_cast<size_t>(c) * inStride).begin(), frames,
-          stateSpan.subspan(static_cast<size_t>(c) * stateStride + histLen)
-              .begin());
+      std::memcpy(
+          state.data() + static_cast<size_t>(c) * stateStride + writePos,
+          inData.data() + static_cast<size_t>(c) * inStride,
+          static_cast<size_t>(frames) * sizeof(float));
     }
 
     const int inPerGroup = inChannels / groups;
     const int outPerGroup = outChannels / groups;
     for (int k = 0; k < kernelSize; ++k) {
-      const int offset = histLen - (kernelSize - 1 - k) * dilation;
+      const int offset = writePos - (kernelSize - 1 - k) * dilation;
       const std::span<const float> w(tapWeights[k]);
       const std::span<const float> stateConst(state);
       if (groups == 1 && pairedOut && useOut < outChannels) {
@@ -935,14 +1140,7 @@ struct CausalConv1d {
       }
     }
 
-    // Shift sliding history forward by `frames`.
-    if (frames > 0 && histLen > 0) {
-      for (int c = 0; c < useIn; ++c) {
-        const std::span<float> row =
-            stateSpan.subspan(static_cast<size_t>(c) * stateStride);
-        std::shift_left(row.begin(), row.begin() + frames + histLen, frames);
-      }
-    }
+    writePos += frames;
   }
 };
 
@@ -1409,6 +1607,9 @@ class WaveNetModel final : public NamModel {
       maxCondChannels = std::max(maxCondChannels, cdOutCh);
     }
 
+    // Ensure zBuf_ can safely alias actOut even when !hasLayer1x1 && bottleneck < channels.
+    maxMidChannels = std::max(maxMidChannels, maxChannels);
+
     // Preallocate zero-alloc real-time scratch buffers.
     condBuf_.assign(static_cast<size_t>(maxCondChannels) * maxBlk, 0.0f);
     xBufA_.assign(static_cast<size_t>(maxChannels) * maxBlk, 0.0f);
@@ -1544,10 +1745,10 @@ class WaveNetModel final : public NamModel {
         }
 
         // Step 3: activation (regular, gated, or blended)
+        std::span<float> actOut(actBuf_);
         if (layer.gating == GatingMode::None) {
           applyActivation(layer.primaryAct, zBuf_, actBn, n, n);
-          std::copy_n(zBuf_.begin(), static_cast<size_t>(actBn) * n,
-                      actBuf_.begin());
+          actOut = zBuf_;
         } else if (layer.gating == GatingMode::Gated) {
           const size_t blockElems = static_cast<size_t>(actBn) * n;
           const std::span<float> x1 = std::span<float>(zBuf_).first(blockElems);
@@ -1573,36 +1774,44 @@ class WaveNetModel final : public NamModel {
         }
 
         if (layer.actPostFilm.active) {
-          layer.actPostFilm.applyInPlace(actBuf_, n, condBuf_, n, n);
+          layer.actPostFilm.applyInPlace(actOut, n, condBuf_, n, n);
         }
 
         // Step 4: residual layer1x1 + skip addition
         if (layer.hasLayer1x1) {
-          layer.layer1x1.process(actBuf_, n, layerOutBuf_, n, n, false, actBn,
+          layer.layer1x1.process(actOut, n, layerOutBuf_, n, n, false, actBn,
                                  actCh);
           if (layer.layer1x1PostFilm.active) {
             layer.layer1x1PostFilm.applyInPlace(layerOutBuf_, n, condBuf_, n,
                                                 n);
           }
           const int total = actCh * n;
-          for (int i = 0; i < total; ++i) curX[i] += layerOutBuf_[i];
+          float* __restrict dst = curX.data();
+          const float* __restrict add = layerOutBuf_.data();
+          for (int i = 0; i < total; ++i) dst[i] += add[i];
         } else {
-          const int total = actCh * n;
-          for (int i = 0; i < total; ++i) curX[i] += actBuf_[i];
+          const int total = std::min(actCh, actBn) * n;
+          float* __restrict dst = curX.data();
+          const float* __restrict add = actOut.data();
+          for (int i = 0; i < total; ++i) dst[i] += add[i];
         }
 
         // Step 5: head skip accumulation
         if (layer.hasHead1x1) {
-          layer.head1x1.process(actBuf_, n, headTermBuf_, n, n, false, actBn,
+          layer.head1x1.process(actOut, n, headTermBuf_, n, n, false, actBn,
                                 layer.head1x1OutChannels);
           if (layer.head1x1PostFilm.active) {
             layer.head1x1PostFilm.applyInPlace(headTermBuf_, n, condBuf_, n, n);
           }
           const int total = layer.head1x1OutChannels * n;
-          for (int i = 0; i < total; ++i) headAccBuf_[i] += headTermBuf_[i];
+          float* __restrict dst = headAccBuf_.data();
+          const float* __restrict add = headTermBuf_.data();
+          for (int i = 0; i < total; ++i) dst[i] += add[i];
         } else {
           const int total = actBn * n;
-          for (int i = 0; i < total; ++i) headAccBuf_[i] += actBuf_[i];
+          float* __restrict dst = headAccBuf_.data();
+          const float* __restrict add = actOut.data();
+          for (int i = 0; i < total; ++i) dst[i] += add[i];
         }
       }
 

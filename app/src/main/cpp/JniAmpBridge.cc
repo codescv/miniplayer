@@ -259,7 +259,7 @@ constexpr const char* kNamResultCtor =
     "(Lcom/miniplayer/app/core/tone/NativeNamModelInfo;Ljava/lang/String;)V";
 constexpr const char* kMetersCtor = "(FFZFFZFZFF)V";
 constexpr const char* kTunerCtor = "(ZFIFF)V";
-constexpr const char* kStatusCtor = "(ZZIIIIIIZZZZIIIIIDILjava/lang/String;IIIZIZZDD)V";
+constexpr const char* kStatusCtor = "(ZZIIIIIIZZZZIIIIIDILjava/lang/String;IIIZIZZDDIIZII)V";
 constexpr const char* kTelemetryCtor = "(JIIIJJJJJJJJJIIIIIIDZZZZZIZJJJJJJ)V";
 
 struct ClassCtor {
@@ -363,7 +363,12 @@ jobject makeStatus(JNIEnv* env, const AndroidAudioStatus& s) {
       static_cast<jint>(s.inputSessionId), static_cast<jboolean>(s.inputMMapUsed),
       static_cast<jboolean>(s.outputMMapUsed),
       static_cast<jdouble>(s.measuredInputLatencyMs),
-      static_cast<jdouble>(s.measuredOutputLatencyMs));
+      static_cast<jdouble>(s.measuredOutputLatencyMs),
+      static_cast<jint>(s.outputFormatActual),
+      static_cast<jint>(s.outputHardwareFormat),
+      static_cast<jboolean>(s.mmapQuerySupported),
+      static_cast<jint>(s.inputExclusiveResult),
+      static_cast<jint>(s.outputExclusiveResult));
   env->DeleteLocalRef(msg);
   return o;
 }

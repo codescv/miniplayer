@@ -306,6 +306,7 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     is ToneNotice.PresetsImported -> s.fmt(s.toneNoticePresetsImportedTpl, notice.count)
                     is ToneNotice.ArrangementsImported -> s.fmt(s.toneNoticeArrangementsImportedTpl, notice.count)
                     is ToneNotice.PackLoaded -> s.fmt(s.tone3000PackLoadedBannerTpl, notice.title, notice.count)
+                    is ToneNotice.UsbHotInputAutoTrimApplied -> s.fmt(s.toneNoticeUsbAutoTrimTpl, notice.trimDb)
                     is ToneNotice.RawError -> notice.message
                 }
                 if (text.isNotBlank()) {

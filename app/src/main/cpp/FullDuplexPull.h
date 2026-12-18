@@ -48,7 +48,9 @@ class FullDuplexPullPolicy {
     // Never clamp below maxBurst_ so large-burst fallbacks (e.g. 960f/1024f)
     // can satisfy their cushion without looping on underruns.
     cushionFrames_ = std::clamp<int32_t>(maxBurst_, 64, 4096);
-    maxBacklogFrames_ = cushionFrames_ + maxBurst_ + 64;
+    // Keep room for `cushionFrames_ + outBurst_` before read plus one extra
+    // producer burst + jitter margin before trimming clock-drift backlog.
+    maxBacklogFrames_ = cushionFrames_ + outBurst_ + maxBurst_ + 64;
     phase_ = Phase::Drain;
     drainCallbacks_ = 0;
     cushionCallbacks_ = 0;
@@ -92,8 +94,11 @@ class FullDuplexPullPolicy {
 
     const int32_t effectiveCushion =
         std::max(cushionFrames_, totalCallbackFrames);
-    const int32_t effectiveMaxBacklog =
-        effectiveCushion + std::max(maxBurst_, totalCallbackFrames) + 64;
+    const int64_t keepBeforeRead =
+        static_cast<int64_t>(effectiveCushion) +
+        static_cast<int64_t>(totalCallbackFrames);
+    const int64_t effectiveMaxBacklog =
+        keepBeforeRead + static_cast<int64_t>(std::max(maxBurst_, totalCallbackFrames)) + 64;
 
     if (phase_ == Phase::Drain) {
       bool drainedToZero = false;
@@ -130,9 +135,19 @@ class FullDuplexPullPolicy {
             static_cast<int32_t>(std::min<int64_t>(avail, 100000)),
             std::memory_order_relaxed);
       }
+      // Require enough frames buffered BEFORE this callback's read so that
+      // `>= inBurst` (when `inBurst > outBurst`) or `>= min(inBurst, callback)`
+      // remains AFTER reading `totalCallbackFrames`. Without this margin,
+      // mismatched bursts (e.g. 240f USB input vs 192f output) exit Cushion on
+      // the first 240f burst, leave only 48f, and immediately underrun 4 ms
+      // later before the next 5 ms USB burst arrives.
+      const int32_t postReadSafety =
+          (inBurst_ > outBurst_) ? inBurst_ : std::min(inBurst_, totalCallbackFrames);
+      const int32_t startThreshold =
+          std::max(effectiveCushion, totalCallbackFrames + postReadSafety);
       const int32_t minCushionCalls =
-          std::max<int32_t>(1, (effectiveCushion + outBurst_ - 1) / outBurst_);
-      const bool readyByCounter = avail >= effectiveCushion;
+          std::max<int32_t>(1, (startThreshold + outBurst_ - 1) / outBurst_);
+      const bool readyByCounter = avail >= startThreshold;
       const bool readyByTime = cushionCallbacks_ > minCushionCalls;
       if (!readyByCounter && !readyByTime) {
         return PullOutcome::Priming;
@@ -150,9 +165,6 @@ class FullDuplexPullPolicy {
           static_cast<int32_t>(std::min<int64_t>(availBefore, 100000)),
           std::memory_order_relaxed);
     }
-    const int64_t keepBeforeRead =
-        static_cast<int64_t>(effectiveCushion) +
-        static_cast<int64_t>(totalCallbackFrames);
     const int64_t trimTrigger =
         std::max<int64_t>(effectiveMaxBacklog, keepBeforeRead + 1);
     if (availBefore > trimTrigger) {

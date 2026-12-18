@@ -82,6 +82,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.miniplayer.app.core.tone.AndroidInputPreset
 import com.miniplayer.app.core.tone.AudioInterfacePreset
+import com.miniplayer.app.core.tone.AudioMeterMath
 import com.miniplayer.app.core.tone.GuitarRigController
 import com.miniplayer.app.core.tone.ToneAssetDescriptor
 import com.miniplayer.app.core.tone.ToneAssetFamily
@@ -1198,7 +1199,9 @@ fun AudioRouteCalibrationSheet(
                     // Real-Time AAudio Telemetry Readout
                     val perfModeStr = if (nativeStatus.outputLowLatency) "LOW_LATENCY" else "STANDARD"
                     val sharingStr = when {
+                        nativeStatus.inputSharingExclusive && nativeStatus.outputSharingExclusive -> "EXCL"
                         nativeStatus.inputSharingExclusive -> "EXCL/SH"
+                        nativeStatus.outputSharingExclusive -> "SH/EXCL"
                         nativeStatus.inputMMapUsed || nativeStatus.outputMMapUsed -> "MMAP/SH"
                         else -> "SHARED"
                     }
@@ -1441,12 +1444,22 @@ fun AudioRouteCalibrationSheet(
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-                    Text(
-                        text = s.toneIoInputPresetHeader,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = s.toneIoInputPresetHeader,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (state.liveMonitorEnabled) {
+                            LiveRawInputMeterBadge(controller = controller)
+                        }
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1613,6 +1626,27 @@ fun AudioRouteCalibrationSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LiveRawInputMeterBadge(controller: GuitarRigController) {
+    val s = LocalAppStrings.current
+    val tel by controller.telemetry.collectAsState()
+    val rawLabel = AudioMeterMath.formatDb(tel.rawInputPeakDb)
+    val inLabel = AudioMeterMath.formatDb(tel.inputPeakDb)
+    val isHot = tel.rawInputPeakDb >= -5.0f
+    Surface(
+        shape = CircleShape,
+        color = if (isHot) ToneAccent.Coral.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Text(
+            text = s.fmt(s.toneIoLiveRawMeterTpl, rawLabel, inLabel),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (isHot) ToneAccent.Coral else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+        )
     }
 }
 

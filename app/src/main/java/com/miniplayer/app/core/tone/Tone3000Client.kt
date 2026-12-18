@@ -146,7 +146,7 @@ sealed class Tone3000Exception(message: String) : Exception(message) {
 class Tone3000Client(
     private val secrets: ToneSecretStore = InMemoryToneSecretStore(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val userAgent: String = "MiniPlayer-Android/1.4.5",
+    private val userAgent: String = "MiniPlayer-Android/1.4.6",
 ) {
     private val refreshLock = Any()
     private var inFlightRefresh: CompletableDeferred<String>? = null

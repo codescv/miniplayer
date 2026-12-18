@@ -1058,7 +1058,7 @@ private fun ToneDualLevelMeters(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                         )
                     }
-                } else if (isHot && !isHalPreClip && inputGainDb > -6.0f) {
+                } else if (isHot && !isHalPreClip && inputGainDb > -12.0f) {
                     Surface(
                         shape = CircleShape,
                         color = ToneAccent.Coral.copy(alpha = 0.16f),

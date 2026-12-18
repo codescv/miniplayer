@@ -14,6 +14,7 @@ class NativeAmpBridge(sampleRate: Double = 48_000.0, maxBlockSize: Int = 1024) :
         const val INPUT_FLAG_PREFER_HIGH_RES = 1 shl 0
         const val INPUT_FLAG_UNPROCESSED_UNSUPPORTED = 1 shl 1
         const val INPUT_FLAG_USB_DEVICE = 1 shl 2
+        const val INPUT_FLAG_ALLOW_EXCLUSIVE_OUTPUT = 1 shl 3
 
         // Bool indices [0..14]
         const val B_MONITOR_ENABLED = 0
@@ -482,12 +483,23 @@ data class NativeAudioStatus(
     val outputMMapUsed: Boolean = false,
     val measuredInputLatencyMs: Double = 0.0,
     val measuredOutputLatencyMs: Double = 0.0,
+    val outputFormatActual: Int = 0,
+    val outputHardwareFormat: Int = 0,
+    val mmapQuerySupported: Boolean = false,
+    val inputExclusiveResult: Int = 0,
+    val outputExclusiveResult: Int = 0,
 ) {
     val inputFormatLabel: String
         get() = formatLabel(inputFormatActual)
 
     val inputHardwareFormatLabel: String
         get() = formatLabel(inputHardwareFormat)
+
+    val outputFormatLabel: String
+        get() = formatLabel(outputFormatActual)
+
+    val outputHardwareFormatLabel: String
+        get() = formatLabel(outputHardwareFormat)
 
     val inputPresetLabel: String
         get() = presetLabel(inputPresetActual)
@@ -543,6 +555,11 @@ data class NativeAudioStatus(
             outputMMapUsed = false,
             measuredInputLatencyMs = 0.0,
             measuredOutputLatencyMs = 0.0,
+            outputFormatActual = 0,
+            outputHardwareFormat = 0,
+            mmapQuerySupported = false,
+            inputExclusiveResult = 0,
+            outputExclusiveResult = 0,
         )
     }
 }

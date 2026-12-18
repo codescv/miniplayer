@@ -165,9 +165,14 @@ class NativeAmpBridgeJniContractTest {
             "AndroidAudioEngine.h must define kInputFlagUsbDevice = 1 << 2",
             engineHeader.contains("kInputFlagUsbDevice = 1 << 2"),
         )
+        assertTrue(
+            "AndroidAudioEngine.h must define kInputFlagAllowExclusiveOutput = 1 << 3",
+            engineHeader.contains("kInputFlagAllowExclusiveOutput = 1 << 3"),
+        )
         assertEquals(1, NativeAmpBridge.INPUT_FLAG_PREFER_HIGH_RES)
         assertEquals(2, NativeAmpBridge.INPUT_FLAG_UNPROCESSED_UNSUPPORTED)
         assertEquals(4, NativeAmpBridge.INPUT_FLAG_USB_DEVICE)
+        assertEquals(8, NativeAmpBridge.INPUT_FLAG_ALLOW_EXCLUSIVE_OUTPUT)
 
         val kotlinConsts: Map<String, Int> = NativeAmpBridge.Companion::class.java.declaredFields
             .plus(NativeAmpBridge::class.java.declaredFields)

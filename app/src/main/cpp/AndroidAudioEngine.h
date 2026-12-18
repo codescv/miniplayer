@@ -47,6 +47,11 @@ struct AndroidAudioStatus {
   bool outputMMapUsed = false;
   double measuredInputLatencyMs = 0.0;
   double measuredOutputLatencyMs = 0.0;
+  int32_t outputFormatActual = 0;
+  int32_t outputHardwareFormat = 0;
+  bool mmapQuerySupported = false;
+  int32_t inputExclusiveResult = 0;
+  int32_t outputExclusiveResult = 0;
 };
 
 /// Direct NDK AAudio host for `AmpSignalChain`:
@@ -74,6 +79,7 @@ class AndroidAudioEngine {
   static constexpr int32_t kInputFlagPreferHighRes = 1 << 0;
   static constexpr int32_t kInputFlagUnprocessedUnsupported = 1 << 1;
   static constexpr int32_t kInputFlagUsbDevice = 1 << 2;
+  static constexpr int32_t kInputFlagAllowExclusiveOutput = 1 << 3;
 
   explicit AndroidAudioEngine(AmpSignalChain* chain);
   ~AndroidAudioEngine();
@@ -117,9 +123,10 @@ class AndroidAudioEngine {
   static void errorCallback(AAudioStream* stream, void* userData,
                             aaudio_result_t error);
 
-  aaudio_data_callback_result_t onOutput(float* out, int32_t numFrames);
+  aaudio_data_callback_result_t onOutput(void* out, int32_t numFrames);
 
-  aaudio_result_t openOutput(int32_t deviceId, int32_t bufferFrames);
+  aaudio_result_t openOutput(int32_t deviceId, int32_t bufferFrames,
+                             bool allowExclusive);
   aaudio_result_t openInput(int32_t deviceId, int32_t sampleRate,
                             int32_t outCapacityFrames,
                             int32_t requestedChannels,
@@ -147,9 +154,14 @@ class AndroidAudioEngine {
   InputSampleFormat inputFormat_ = InputSampleFormat::PcmFloat;
   int32_t inputFormatActual_ = 0;
   int32_t inputHardwareFormat_ = 0;
+  InputSampleFormat outputFormat_ = InputSampleFormat::PcmFloat;
+  int32_t outputFormatActual_ = 0;
+  int32_t outputHardwareFormat_ = 0;
   int32_t inputSessionId_ = 0;
   bool inputMMapUsed_ = false;
   bool outputMMapUsed_ = false;
+  int32_t inputExclusiveResult_ = 0;
+  int32_t outputExclusiveResult_ = 0;
   std::string lastErrorMessage_;
 
   // Output LatencyTuner state (output-thread owned while running).

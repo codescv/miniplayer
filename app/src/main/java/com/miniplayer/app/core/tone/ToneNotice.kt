@@ -15,5 +15,6 @@ sealed class ToneNotice {
     data class PresetsImported(val count: Int) : ToneNotice()
     data class ArrangementsImported(val count: Int) : ToneNotice()
     data class PackLoaded(val title: String, val count: Int) : ToneNotice()
+    data class UsbHotInputAutoTrimApplied(val trimDb: Int) : ToneNotice()
     data class RawError(val message: String) : ToneNotice()
 }

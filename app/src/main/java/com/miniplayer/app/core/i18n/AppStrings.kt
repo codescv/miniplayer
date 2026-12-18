@@ -642,6 +642,7 @@ interface AppStrings {
     val toneMeterHalClipAction: String
     val toneMeterSwitchGenericBtn: String
     val toneMeterTrimChipTpl: String
+    val toneIoLiveRawMeterTpl: String
     val toneAssetPickerAmpTitle: String
     val toneAssetPickerPedalTitle: String
     val toneAssetPickerIrTitle: String
@@ -703,6 +704,7 @@ interface AppStrings {
     val practiceSectionMergeDeleteAction: String
     val toneNoticeMicPermissionDenied: String
     val toneNoticeMicFgsBlocked: String
+    val toneNoticeUsbAutoTrimTpl: String
     val toneNoticeFileTooLarge: String
     val toneNoticeUnsupportedFile: String
     val toneNoticeUnsupportedSchema: String
@@ -1436,6 +1438,7 @@ interface AppStrings {
             override val toneMeterHalClipAction = "前级/系统削波 · 请调低声卡增益"
             override val toneMeterSwitchGenericBtn = "切 Generic 干净采集"
             override val toneMeterTrimChipTpl = "输入增益 {0}"
+            override val toneIoLiveRawMeterTpl = "原始 {0} → 输入 {1}"
             override val toneAssetPickerAmpTitle = "选择箱头模型 (NAM)"
             override val toneAssetPickerPedalTitle = "选择单块模型 (NAM)"
             override val toneAssetPickerIrTitle = "选择箱体 IR (.wav)"
@@ -1497,6 +1500,7 @@ interface AppStrings {
             override val practiceSectionMergeDeleteAction = "合并并删除此段落"
             override val toneNoticeMicPermissionDenied = "未授予麦克风权限，实时吉他监听与调音器不可用（内置 DI 试听仍可正常使用）"
             override val toneNoticeMicFgsBlocked = "系统阻止启动后台音频监听服务，请回到前台后重新开启监听"
+            override val toneNoticeUsbAutoTrimTpl = "检测到安卓 USB 输入电平偏高，已自动衰减至 {0} dB（可在 I/O 中微调）"
             override val toneNoticeFileTooLarge = "文件为空或超过 64 MB 大小上限"
             override val toneNoticeUnsupportedFile = "不支持的音色文件格式，请选择 .nam 或 .wav 文件"
             override val toneNoticeUnsupportedSchema = "无法识别的音色分享文件格式（需 .playtone 或 .playarr）"
@@ -2125,6 +2129,7 @@ interface AppStrings {
             override val toneMeterHalClipAction = "Pre-App Clip · Lower Interface Gain"
             override val toneMeterSwitchGenericBtn = "Use Clean Generic"
             override val toneMeterTrimChipTpl = "IN Trim {0}"
+            override val toneIoLiveRawMeterTpl = "Raw {0} → In {1}"
             override val toneAssetPickerAmpTitle = "Select Amp Model (NAM)"
             override val toneAssetPickerPedalTitle = "Select Pedal Model (NAM)"
             override val toneAssetPickerIrTitle = "Select Cabinet IR (.wav)"
@@ -2186,6 +2191,7 @@ interface AppStrings {
             override val practiceSectionMergeDeleteAction = "Merge & Remove Section"
             override val toneNoticeMicPermissionDenied = "Microphone permission denied. Live monitor and tuner are unavailable (offline DI audition still works)."
             override val toneNoticeMicFgsBlocked = "System blocked live audio foreground service. Return to the app and toggle Monitor again."
+            override val toneNoticeUsbAutoTrimTpl = "Hot Android USB input detected — auto-trimmed to {0} dB (adjustable in I/O)"
             override val toneNoticeFileTooLarge = "File is empty or exceeds the 64 MB limit"
             override val toneNoticeUnsupportedFile = "Unsupported tone file. Choose a .nam or .wav file."
             override val toneNoticeUnsupportedSchema = "Unrecognized interchange file schema (expected .playtone or .playarr)."
@@ -2814,6 +2820,7 @@ interface AppStrings {
             override val toneMeterHalClipAction = "前段クリップ · I/F ゲイン下げ"
             override val toneMeterSwitchGenericBtn = "Generic クリーン切替"
             override val toneMeterTrimChipTpl = "入力トリム {0}"
+            override val toneIoLiveRawMeterTpl = "生入力 {0} → 入力 {1}"
             override val toneAssetPickerAmpTitle = "アンプモデルを選択 (NAM)"
             override val toneAssetPickerPedalTitle = "ペダルモデルを選択 (NAM)"
             override val toneAssetPickerIrTitle = "キャビネット IR を選択 (.wav)"
@@ -2875,6 +2882,7 @@ interface AppStrings {
             override val practiceSectionMergeDeleteAction = "統合して削除"
             override val toneNoticeMicPermissionDenied = "マイク権限が拒否されました。ライブモニターとチューナーは使用できません（内蔵 DI 試聴は利用可能）"
             override val toneNoticeMicFgsBlocked = "バックグラウンド音声サービスの起動が制限されました。アプリ画面から再度オンにしてください"
+            override val toneNoticeUsbAutoTrimTpl = "Android USB 入力過大を検出したため自動で {0} dB に減衰しました（I/O で調整可）"
             override val toneNoticeFileTooLarge = "ファイルが空または 64 MB の上限を超えています"
             override val toneNoticeUnsupportedFile = "未対応の音色ファイルです。.nam または .wav を選択してください"
             override val toneNoticeUnsupportedSchema = "未対応の共有ファイル形式です（.playtone または .playarr が必要）"
