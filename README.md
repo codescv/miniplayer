@@ -39,6 +39,16 @@ Minimalist, offline-first **Android Local Music & Video Player** built with **Je
 
 ---
 
+## What's New in `v1.1.0` (`versionCode = 10100`)
+
+1. **Full NAM Guitar Amp Studio (`音色` Tab — 100% iOS v1.4.3 Parity)**:
+   - **Native C++20 NAM A1/A2 Inference Engine & Low-Latency NDK AAudio USB Audio (`app/src/main/cpp/`)**: Zero-dependency C++20 WaveNet A1/A2 (`SlimmableContainer`), LSTM, ConvNet, and Linear NAM inference paired with a 512-pt Radix-2 Real FFT hybrid 0-latency IR cabinet convolver, 5-way Drive (`TS808`, `BD-2`, `RAT 2`, `Clean Boost`, `Pedal NAM`), 4-band EQ + Post-Comp, Stereo Ping-Pong Delay (with track BPM sync), Schroeder Plate Reverb, YIN chromatic tuner, 15 s live DI recorder, and lock-free SPSC ring buffer over direct NDK AAudio (`EXCLUSIVE`/`SHARED` input + `SHARED` `LOW_LATENCY` output coexisting cleanly with Media3 backing tracks).
+   - **Bundled Curated TonePack (64 NAM A2 Captures + 12 IRs + 4 Studio DI Loops + 10 Read-Only Built-In Presets)**: 48 Amps/Full-Rigs across 19 Gear Families, 16 Pedals across 7 Gear Families, 12 48 kHz studio cabinet IRs, 4 offline DI audition loops (`J-Rock`, `Lead`, `Blues`, `Clean` — working offline without USB or mic permission), and 10 level-matched read-only built-in presets with `zh`/`en`/`ja` notes.
+   - **Complete Amp Studio UI, Sheets & TONE3000 Integration (`ui/tone/`, `AmpCabinetIcon.kt`)**: 3-tab bottom dock (`媒体库` / `播放列表` / `音色` with custom flat vector `AmpCabinetIcon` + emerald live LED), isolated 30 Hz IN/OUT dBFS meters & chromatic tuner, interactive 6-block signal chain with inline Gear Family stage strips, tabbed `TonePresetPickerSheet` (`预置` / `自定义`), grouped `ToneAssetPickerSheet`, `AudioRouteCalibrationSheet` (with OnePlus/ColorOS OTG hint, Audient iD14 / RØDE AI-1 / Scarlett presets, and RT AAudio telemetry), and `Tone3000BrowserSheet` (OAuth 2.0 PKCE `miniplayer://oauth/tone3000`, Web Picker, Bocchi/Mayer quick searches, and batch "Download Pack (N)").
+   - **Practice Mode Integration & PlayTone v1.1 Interchange**: Adds `PracticeToneStrip`, expandable `ToneQuickInlinePanel` (0–150% Guitar & Backing mix, per-track preset pin, Song Tone Arrangement timeline), playhead section divider splitting (`>= 500 ms` guard) with coral dividers & `PracticeSectionsRow` chips, and 3-way `PracticeLoopMode` (`OFF` / `TRACK` / `SECTION`) with non-destructive A-B suspension (`DATABASE_VERSION = 6`), plus `.playtone` / `.playarr` file open/share and LAN Web Studio `/api/tone/*` endpoints.
+
+---
+
 ## What's New in `v1.0.18` (`versionCode = 10018`)
 
 1. **Single-Language UI in 简体中文 / English / 日本語 with Live Switching (`core/i18n/`, `ui/LocalAppStrings.kt`, `SettingsScreen.kt`)**:

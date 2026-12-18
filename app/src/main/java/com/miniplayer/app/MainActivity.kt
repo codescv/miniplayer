@@ -2,6 +2,8 @@
 
 package com.miniplayer.app
 
+import android.Manifest
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
@@ -10,29 +12,46 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.QueueMusic
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.miniplayer.app.core.tone.GuitarRigHolder
 import com.miniplayer.app.lan.LanStudioManager
 import com.miniplayer.app.lan.LanStudioSheet
 import com.miniplayer.app.ui.*
+import com.miniplayer.app.ui.components.AmpCabinetIcon
 import com.miniplayer.app.ui.theme.MiniPlayerTheme
+import com.miniplayer.app.ui.tone.ToneAccent
+import com.miniplayer.app.ui.tone.ToneStudioScreen
+import kotlinx.coroutines.flow.MutableStateFlow
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
+    private val pendingIncomingIntent = MutableStateFlow<Intent?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (intent != null) {
+            pendingIncomingIntent.value = intent
+        }
         setContent {
             MiniPlayerTheme {
                 val vm: MiniPlayerViewModel = viewModel()
@@ -46,6 +65,12 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                val incomingIntent by pendingIncomingIntent.collectAsState()
+                LaunchedEffect(incomingIntent, vm) {
+                    val target = incomingIntent ?: return@LaunchedEffect
+                    pendingIncomingIntent.value = null
+                    handleIncomingIntent(target, vm)
+                }
                 KeepScreenOnEffect(activity = this, viewModel = vm)
                 BackgroundVideoAudioContinuationEffect(viewModel = vm)
                 MiniPlayerAppShell(
@@ -56,6 +81,39 @@ class MainActivity : ComponentActivity() {
                             controller = lanController,
                         )
                     },
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pendingIncomingIntent.value = intent
+    }
+
+    private fun handleIncomingIntent(intent: Intent, vm: MiniPlayerViewModel) {
+        if (intent.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        if (uri.scheme.equals("miniplayer", ignoreCase = true) &&
+            uri.host.equals("oauth", ignoreCase = true)
+        ) {
+            vm.guitarRigController.handleOAuthCallbackUri(uri)
+            return
+        }
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if (scheme == "content" || scheme == "file") {
+            val lowerPath = (uri.lastPathSegment ?: uri.path ?: "").lowercase(Locale.ROOT)
+            val isToneInterchange = lowerPath.endsWith(".playtone") ||
+                lowerPath.endsWith(".playtone.json") ||
+                lowerPath.endsWith(".playarr") ||
+                lowerPath.endsWith(".playarr.json") ||
+                scheme == "content"
+            if (isToneInterchange) {
+                vm.importToneInterchangeUri(
+                    uri = uri,
+                    forceCurrentTrack = false,
+                    switchToToneTabIfPresets = true,
                 )
             }
         }
@@ -105,6 +163,7 @@ private fun BackgroundVideoAudioContinuationEffect(viewModel: MiniPlayerViewMode
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
+                    GuitarRigHolder.setAppInForeground(true)
                     viewModel.playerController.onUiStarted()
                     if (hasSeenInitialStart) {
                         viewModel.onAppForegrounded()
@@ -113,7 +172,10 @@ private fun BackgroundVideoAudioContinuationEffect(viewModel: MiniPlayerViewMode
                         viewModel.resumePendingInstallIfPermitted()
                     }
                 }
-                Lifecycle.Event.ON_STOP -> viewModel.playerController.onUiStopped()
+                Lifecycle.Event.ON_STOP -> {
+                    GuitarRigHolder.setAppInForeground(false)
+                    viewModel.playerController.onUiStopped()
+                }
                 else -> Unit
             }
         }
@@ -146,10 +208,36 @@ fun MiniPlayerAppShell(
     val batchProgress by viewModel.batchProgress.collectAsState()
     val isCommittingBatch by viewModel.isCommittingBatch.collectAsState()
     val settings by viewModel.settings.collectAsState()
+    val guitarState by viewModel.guitarRigController.uiState.collectAsState()
 
+    val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val haptic = LocalHapticFeedback.current
     var pendingExportPlaylistId by remember { mutableStateOf<Long?>(null) }
+
+    // Runtime RECORD_AUDIO permission request driven by GuitarRigController.pendingPermissionAction
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        viewModel.guitarRigController.onRecordAudioPermissionResult(granted)
+    }
+
+    LaunchedEffect(guitarState.pendingPermissionAction) {
+        if (guitarState.pendingPermissionAction != null) {
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    // Launch external browser for TONE3000 OAuth PKCE authorize URLs
+    LaunchedEffect(viewModel.guitarRigController) {
+        viewModel.guitarRigController.openOAuthUrlEvents.collect { url ->
+            runCatching {
+                context.startActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }
+        }
+    }
 
     LaunchedEffect(viewModel) {
         viewModel.snackbarMessages.collect { msg ->
@@ -210,7 +298,7 @@ fun MiniPlayerAppShell(
                                 )
                             }
 
-                            // Strict 2 Top-Level Bottom Tabs: Library & Playlists (§3.2)
+                            // 3 Top-Level Bottom Tabs: Library, Playlists, and Amp Studio
                             NavigationBar {
                                 NavigationBarItem(
                                     selected = selectedTab == MainTab.LIBRARY,
@@ -238,6 +326,29 @@ fun MiniPlayerAppShell(
                                     },
                                     label = { Text(strings.tabPlaylists) },
                                 )
+                                NavigationBarItem(
+                                    selected = selectedTab == MainTab.TONE,
+                                    onClick = { viewModel.selectTab(MainTab.TONE) },
+                                    icon = {
+                                        Box(contentAlignment = Alignment.TopEnd) {
+                                            Icon(
+                                                imageVector = AmpCabinetIcon,
+                                                contentDescription = strings.tabTone,
+                                                modifier = Modifier.size(24.dp),
+                                            )
+                                            if (guitarState.liveMonitorEnabled) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(8.dp)
+                                                        .offset(x = 3.dp, y = (-2).dp)
+                                                        .clip(CircleShape)
+                                                        .background(ToneAccent.Emerald),
+                                                )
+                                            }
+                                        }
+                                    },
+                                    label = { Text(strings.tabTone) },
+                                )
                             }
                         }
                     },
@@ -261,6 +372,19 @@ fun MiniPlayerAppShell(
                                     onExportM3uRequest = { playlistId, playlistName ->
                                         pendingExportPlaylistId = playlistId
                                         exportM3uLauncher.launch("${playlistName.ifBlank { "playlist" }}.m3u8")
+                                    },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            MainTab.TONE -> {
+                                ToneStudioScreen(
+                                    controller = viewModel.guitarRigController,
+                                    onImportInterchangeUri = { uri ->
+                                        viewModel.importToneInterchangeUri(
+                                            uri = uri,
+                                            forceCurrentTrack = false,
+                                            switchToToneTabIfPresets = true,
+                                        )
                                     },
                                     modifier = Modifier.fillMaxSize(),
                                 )

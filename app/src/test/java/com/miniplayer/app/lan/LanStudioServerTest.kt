@@ -31,6 +31,12 @@ import com.miniplayer.app.core.model.PracticeState
 import com.miniplayer.app.core.model.SafRoot
 import com.miniplayer.app.core.model.ScanProgress
 import com.miniplayer.app.core.model.UpdateInfo
+import com.miniplayer.app.core.tone.SongToneArrangement
+import com.miniplayer.app.core.tone.SongToneSection
+import com.miniplayer.app.core.tone.ToneInterchange
+import com.miniplayer.app.core.tone.TonePackCatalog
+import com.miniplayer.app.core.tone.TonePreset
+import com.miniplayer.app.core.tone.TonePresetStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
@@ -781,6 +787,115 @@ class LanStudioServerTest {
             assertEquals(200, httpRequest("GET", "/api/items", overrideBaseUrl = pinBase).status)
         } finally {
             pinServer.stop()
+        }
+    }
+
+    @Test
+    fun toneEndpointsExportAndImportPresetsAndArrangements() {
+        val toneDir = Files.createTempDirectory("miniplayer_lan_tone_").toFile()
+        val toneStore = TonePresetStore(
+            file = File(toneDir, "tone_presets.json"),
+            cacheRootDir = File(toneDir, "cache"),
+        )
+        var presetsReloadedId: String? = null
+        var presetsReloadCount = 0
+        var arrangementsReloadCount = 0
+
+        val toneServer = LanStudioServer(
+            config = LanServerConfig(
+                port = 0,
+                bindAddress = "127.0.0.1",
+            ),
+            core = fakeCore,
+            storage = storageGateway,
+            toneStore = toneStore,
+            onTonePresetsImported = { id ->
+                presetsReloadCount++
+                presetsReloadedId = id
+            },
+            onToneArrangementsImported = {
+                arrangementsReloadCount++
+            },
+        )
+        toneServer.start()
+        try {
+            val toneBase = "http://127.0.0.1:${toneServer.boundPort}"
+
+            // 1. GET /api/tone/presets exports valid .playtone JSON containing all 10 built-in presets
+            val getPresets = httpRequest("GET", "/api/tone/presets?embed=1", overrideBaseUrl = toneBase)
+            assertEquals(200, getPresets.status)
+            assertTrue(getPresets.bodyUtf8.contains("miniplayer.tone.preset.v1"))
+            assertEquals(TonePackCatalog.builtInPresets.size, toneStore.builtInPresets.size)
+
+            // 2. POST /api/tone/presets/import imports a custom preset and invokes reload callback
+            val custom = TonePreset(
+                name = "LAN Imported Crunch",
+                isBuiltIn = false,
+                ampNamAssetId = TonePackCatalog.builtInAmps.first().id,
+                cabIrAssetId = TonePackCatalog.builtInIRs.first().id,
+            )
+            val exportBytes = ToneInterchange.exportPresetsJson(listOf(custom), toneStore, embedCustomAssets = false)
+            val importPresets = httpRequest(
+                method = "POST",
+                path = "/api/tone/presets/import?select=1",
+                rawBody = exportBytes,
+                headers = mapOf("Content-Type" to "application/json"),
+                overrideBaseUrl = toneBase,
+            )
+            assertEquals(201, importPresets.status)
+            assertTrue(importPresets.bodyUtf8.contains("\"importedCount\":1"))
+            assertEquals(1, presetsReloadCount)
+            assertNotNull(presetsReloadedId)
+            assertTrue(toneStore.customPresets.any { it.name == "LAN Imported Crunch" })
+
+            // 3. POST /api/tone/arrangements/import imports a SongToneArrangement & triggers reload
+            val track = fakeCore.library.allMediaItems.value.first()
+            val arr = SongToneArrangement(
+                trackId = track.itemId.toString(),
+                trackTitle = track.title,
+                trackArtist = track.artist,
+                sections = listOf(
+                    SongToneSection(label = "Intro", startMs = 0L, endMs = 15_000L, presetName = custom.name),
+                    SongToneSection(label = "Solo", startMs = 15_000L, endMs = 30_000L, presetName = custom.name),
+                ),
+            )
+            val arrBytes = ToneInterchange.exportArrangementsJson(listOf(arr))
+            val importArr = httpRequest(
+                method = "POST",
+                path = "/api/tone/arrangements/import?trackId=${track.itemId}",
+                rawBody = arrBytes,
+                headers = mapOf("Content-Type" to "application/json"),
+                overrideBaseUrl = toneBase,
+            )
+            assertEquals(201, importArr.status)
+            assertTrue(importArr.bodyUtf8.contains("\"importedCount\":1"))
+            assertEquals(1, arrangementsReloadCount)
+
+            // 4. GET /api/tone/arrangements?trackId= returns the imported arrangement
+            val getArr = httpRequest(
+                method = "GET",
+                path = "/api/tone/arrangements?trackId=${track.itemId}",
+                overrideBaseUrl = toneBase,
+            )
+            assertEquals(200, getArr.status)
+            assertTrue(getArr.bodyUtf8.contains("miniplayer.tone.arrangement.v1"))
+            assertTrue(getArr.bodyUtf8.contains("Solo"))
+
+            // 5. Invalid JSON payload returns 400
+            val badReq = httpRequest(
+                method = "POST",
+                path = "/api/tone/presets/import",
+                rawBody = "{bad".toByteArray(Charsets.UTF_8),
+                headers = mapOf("Content-Type" to "application/json"),
+                overrideBaseUrl = toneBase,
+            )
+            assertEquals(400, badReq.status)
+
+            // 6. Server without toneStore returns 503
+            assertEquals(503, httpRequest("GET", "/api/tone/presets").status)
+        } finally {
+            toneServer.stop()
+            toneDir.deleteRecursively()
         }
     }
 

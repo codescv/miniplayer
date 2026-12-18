@@ -3,6 +3,7 @@ package com.miniplayer.app.core.i18n
 import com.miniplayer.app.core.db.MediaRepository
 import com.miniplayer.app.core.db.MiniPlayerDatabase
 import com.miniplayer.app.core.model.AlbumSummary
+import com.miniplayer.app.core.model.PracticeLoopMode
 import com.miniplayer.app.core.model.StemType
 import com.miniplayer.app.lan.LanStudioWebApp
 import kotlinx.coroutines.runBlocking
@@ -177,6 +178,19 @@ class AppI18nTest {
         assertEquals("Various Artists", AppStrings.EN.displayArtist(AlbumSummary.VARIOUS_ARTISTS_KEY))
         assertEquals("ヴァリアス・アーティスト", AppStrings.JA.displayArtist(AlbumSummary.VARIOUS_ARTISTS_KEY))
         assertEquals("結束バンド", AppStrings.EN.displayArtist("結束バンド"))
+
+        // Amp Studio 3rd tab & 3-way PracticeLoopMode labels localized in all 3 languages
+        assertEquals("音色", AppStrings.ZH.tabTone)
+        assertEquals("Amp", AppStrings.EN.tabTone)
+        assertEquals("アンプ", AppStrings.JA.tabTone)
+        for (mode in PracticeLoopMode.entries) {
+            assertTrue(AppStrings.ZH.practiceLoopModeShortLabel(mode).isNotBlank())
+            assertTrue(AppStrings.EN.practiceLoopModeShortLabel(mode).isNotBlank())
+            assertTrue(AppStrings.JA.practiceLoopModeShortLabel(mode).isNotBlank())
+            assertTrue(AppStrings.ZH.practiceLoopModeFullLabel(mode).isNotBlank())
+            assertTrue(AppStrings.EN.practiceLoopModeFullLabel(mode).isNotBlank())
+            assertTrue(AppStrings.JA.practiceLoopModeFullLabel(mode).isNotBlank())
+        }
     }
 
     @Test

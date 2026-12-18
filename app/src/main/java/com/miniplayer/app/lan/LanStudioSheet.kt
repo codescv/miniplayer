@@ -76,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import com.miniplayer.app.core.CoreRegistry
 import com.miniplayer.app.core.MiniPlayerCoreProvider
 import com.miniplayer.app.core.i18n.AppStrings
+import com.miniplayer.app.core.tone.GuitarRigHolder
 import com.miniplayer.app.ui.LocalAppStrings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -293,10 +294,18 @@ class LanStudioController(
             sessionPin = pin,
             currentlyPlayingItemIdProvider = { currentlyPlayingItemIdProvider() },
         )
+        val guitarRig = GuitarRigHolder.getOrCreate(appContext)
         val instance = LanStudioServer(
             config = cfg,
             core = coreProvider(),
             storage = storageGateway,
+            toneStore = guitarRig.store,
+            onTonePresetsImported = { selectId ->
+                guitarRig.reloadFromStore(selectPresetId = selectId)
+            },
+            onToneArrangementsImported = {
+                guitarRig.reloadArrangementsFromStore()
+            },
         )
         try {
             instance.start()

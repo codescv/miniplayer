@@ -24,6 +24,10 @@ import com.miniplayer.app.core.model.PracticeMath
 import com.miniplayer.app.core.model.PracticeState
 import com.miniplayer.app.core.model.SafRoot
 import com.miniplayer.app.core.model.SubfolderEntry
+import com.miniplayer.app.core.tone.PlayToneImportConflictPolicy
+import com.miniplayer.app.core.tone.ToneInterchange
+import com.miniplayer.app.core.tone.TonePresetStore
+import com.miniplayer.app.core.tone.ToneTrackDescriptor
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -114,6 +118,9 @@ class LanStudioServer(
     val config: LanServerConfig = LanServerConfig(),
     private val core: MiniPlayerCoreProvider,
     private val storage: LanStorageGateway = LocalLanStorageGateway(),
+    private val toneStore: TonePresetStore? = null,
+    private val onTonePresetsImported: ((selectPresetId: String?) -> Unit)? = null,
+    private val onToneArrangementsImported: (() -> Unit)? = null,
 ) {
     private val _events = MutableSharedFlow<LanServerEvent>(
         replay = 0,
@@ -519,6 +526,18 @@ class LanStudioServer(
                     val pathId = extractNumericSuffix(rawPath, "/api/practice/bookmark/")!!.toString()
                     handleDeleteBookmark(clientIp, query + ("bookmarkId" to pathId), headers, input, output, requestWantsClose)
                 }
+
+                rawPath == "/api/tone/presets" && (method == "GET" || method == "HEAD") ->
+                    handleExportTonePresets(clientIp, query, output, headOnly, requestWantsClose)
+
+                (rawPath == "/api/tone/presets/import" || rawPath == "/api/tone/presets") && method == "POST" ->
+                    handleImportTonePresets(clientIp, query, headers, input, output, requestWantsClose)
+
+                rawPath == "/api/tone/arrangements" && (method == "GET" || method == "HEAD") ->
+                    handleExportToneArrangements(clientIp, query, output, headOnly, requestWantsClose)
+
+                (rawPath == "/api/tone/arrangements/import" || rawPath == "/api/tone/arrangements") && method == "POST" ->
+                    handleImportToneArrangements(clientIp, query, headers, input, output, requestWantsClose)
 
                 else -> {
                     recordRequest(clientIp, method, rawPath, 404)
@@ -2367,6 +2386,189 @@ class LanStudioServer(
             boundedLength = 0L,
             requiresClose = false,
         )
+    }
+
+    private fun handleExportTonePresets(
+        clientIp: String,
+        query: Map<String, String>,
+        output: OutputStream,
+        headOnly: Boolean,
+        closeConnection: Boolean,
+    ): Boolean {
+        val store = toneStore ?: throw LanHttpException(503, "Service Unavailable", "Tone store unavailable")
+        val embed = query["embed"] == "1" || query["embed"].equals("true", ignoreCase = true)
+        val data = ToneInterchange.exportPresetsJson(
+            presets = store.presets,
+            store = store,
+            embedCustomAssets = embed,
+        )
+        recordRequest(clientIp, if (headOnly) "HEAD" else "GET", "/api/tone/presets", 200)
+        writeSimpleResponse(
+            out = output,
+            status = 200,
+            reason = "OK",
+            contentType = "application/json; charset=utf-8",
+            body = data,
+            headOnly = headOnly,
+            closeConnection = closeConnection,
+            extraHeaders = listOf("Content-Disposition" to "attachment; filename=\"play_presets.playtone\""),
+        )
+        return !closeConnection
+    }
+
+    private fun handleImportTonePresets(
+        clientIp: String,
+        query: Map<String, String>,
+        headers: Map<String, String>,
+        input: InputStream,
+        output: OutputStream,
+        closeConnection: Boolean,
+    ): Boolean {
+        if (config.readOnly) {
+            throw LanHttpException(403, "Forbidden", "Server is running in read-only mode")
+        }
+        val store = toneStore ?: throw LanHttpException(503, "Service Unavailable", "Tone store unavailable")
+        val (rawBytes, mustClose) = readBoundedBytesBody(headers, input, ToneInterchange.MAX_FILE_BYTES)
+        val overwrite = query["overwrite"] == "1" || query["overwrite"].equals("true", ignoreCase = true)
+        val selectFirst = query["select"] == "1" || query["select"].equals("true", ignoreCase = true)
+        val report = try {
+            ToneInterchange.importPresetsJson(
+                data = rawBytes,
+                store = store,
+                conflictPolicy = if (overwrite) {
+                    PlayToneImportConflictPolicy.OVERWRITE_CUSTOM
+                } else {
+                    PlayToneImportConflictPolicy.KEEP_BOTH
+                },
+            )
+        } catch (t: Throwable) {
+            throw LanHttpException(400, "Bad Request", "Invalid .playtone JSON: ${t.message ?: "malformed"}")
+        }
+        val selectId = if (selectFirst) report.importedPresets.firstOrNull()?.id else null
+        onTonePresetsImported?.invoke(selectId)
+
+        val payload = LanJson.obj(
+            "ok" to JsonValue.Bool(true),
+            "importedCount" to JsonValue.Num(report.importedPresets.size),
+            "importedAssetsCount" to JsonValue.Num(report.importedAssetsCount),
+            "presetIDs" to JsonValue.Arr(report.importedPresets.map { JsonValue.Str(it.id) }),
+            "unresolvedTone3000Count" to JsonValue.Num(report.unresolvedTone3000Refs.size),
+        )
+        recordRequest(clientIp, "POST", "/api/tone/presets/import", 201)
+        val bodyBytes = LanJson.stringify(payload).toByteArray(Charsets.UTF_8)
+        writeSimpleResponse(
+            out = output,
+            status = 201,
+            reason = "Created",
+            contentType = "application/json; charset=utf-8",
+            body = bodyBytes,
+            headOnly = false,
+            closeConnection = closeConnection || mustClose,
+        )
+        return !(closeConnection || mustClose)
+    }
+
+    private fun handleExportToneArrangements(
+        clientIp: String,
+        query: Map<String, String>,
+        output: OutputStream,
+        headOnly: Boolean,
+        closeConnection: Boolean,
+    ): Boolean {
+        val store = toneStore ?: throw LanHttpException(503, "Service Unavailable", "Tone store unavailable")
+        val trackId = query["trackId"]?.trim()?.takeIf { it.isNotEmpty() }
+        val list = if (trackId != null) {
+            store.arrangement(trackId)?.let(::listOf).orEmpty()
+        } else {
+            store.arrangements
+        }
+        val data = ToneInterchange.exportArrangementsJson(list)
+        recordRequest(clientIp, if (headOnly) "HEAD" else "GET", "/api/tone/arrangements", 200)
+        writeSimpleResponse(
+            out = output,
+            status = 200,
+            reason = "OK",
+            contentType = "application/json; charset=utf-8",
+            body = data,
+            headOnly = headOnly,
+            closeConnection = closeConnection,
+            extraHeaders = listOf("Content-Disposition" to "attachment; filename=\"play_arrangements.playarr\""),
+        )
+        return !closeConnection
+    }
+
+    private fun handleImportToneArrangements(
+        clientIp: String,
+        query: Map<String, String>,
+        headers: Map<String, String>,
+        input: InputStream,
+        output: OutputStream,
+        closeConnection: Boolean,
+    ): Boolean {
+        if (config.readOnly) {
+            throw LanHttpException(403, "Forbidden", "Server is running in read-only mode")
+        }
+        val store = toneStore ?: throw LanHttpException(503, "Service Unavailable", "Tone store unavailable")
+        val (rawBytes, mustClose) = readBoundedBytesBody(headers, input, 4 * 1024 * 1024)
+        val targetTrackId = query["trackId"]?.trim()?.takeIf { it.isNotEmpty() }
+        val tracks = core.library.allMediaItems.value.map(ToneTrackDescriptor::fromMediaItem)
+        val report = try {
+            ToneInterchange.importArrangementsJson(
+                data = rawBytes,
+                store = store,
+                tracks = tracks,
+                targetTrackId = targetTrackId,
+                forceTargetTrack = targetTrackId != null,
+            )
+        } catch (t: Throwable) {
+            throw LanHttpException(400, "Bad Request", "Invalid .playarr JSON: ${t.message ?: "malformed"}")
+        }
+        onToneArrangementsImported?.invoke()
+
+        val payload = LanJson.obj(
+            "ok" to JsonValue.Bool(true),
+            "importedCount" to JsonValue.Num(report.importedArrangements.size),
+            "trackIDs" to JsonValue.Arr(report.importedArrangements.map { JsonValue.Str(it.trackId) }),
+            "unmatchedTrackTitles" to JsonValue.Arr(report.unmatchedTrackTitles.map { JsonValue.Str(it) }),
+        )
+        recordRequest(clientIp, "POST", "/api/tone/arrangements/import", 201)
+        val bodyBytes = LanJson.stringify(payload).toByteArray(Charsets.UTF_8)
+        writeSimpleResponse(
+            out = output,
+            status = 201,
+            reason = "Created",
+            contentType = "application/json; charset=utf-8",
+            body = bodyBytes,
+            headOnly = false,
+            closeConnection = closeConnection || mustClose,
+        )
+        return !(closeConnection || mustClose)
+    }
+
+    private fun readBoundedBytesBody(
+        headers: Map<String, String>,
+        rawInput: InputStream,
+        maxBytes: Int,
+    ): Pair<ByteArray, Boolean> {
+        val bodyInfo = prepareRequestBody(headers, rawInput, sendContinueIfNeeded = false)
+        if (bodyInfo.boundedLength != null && bodyInfo.boundedLength > maxBytes) {
+            throw LanHttpException(413, "Payload Too Large", "Request payload exceeds $maxBytes bytes")
+        }
+        val out = ByteArrayOutputStream(minOf(bodyInfo.boundedLength?.toInt() ?: 256, 65536).coerceAtLeast(32))
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = bodyInfo.stream.read(buf)
+            if (n < 0) break
+            if (n > 0) {
+                total += n
+                if (total > maxBytes) {
+                    throw LanHttpException(413, "Payload Too Large", "Request payload exceeds $maxBytes bytes")
+                }
+                out.write(buf, 0, n)
+            }
+        }
+        return out.toByteArray() to bodyInfo.requiresClose
     }
 
     private fun readBoundedUtf8Body(

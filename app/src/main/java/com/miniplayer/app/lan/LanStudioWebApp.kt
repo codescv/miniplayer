@@ -582,6 +582,19 @@ tr:hover td { background: var(--hover); }
               <button class="btn btn-primary" style="width:100%;" onclick="savePracticeStateToPhone()">${h(s.savePracticeStateBtn)}</button>
             </div>
           </div>
+          <div class="card" style="margin-top:14px;">
+            <div class="card-title">${h(s.toneCardTitle)}</div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">${h(s.toneCardSubtitle)}</div>
+            <div class="chip-row" style="margin-bottom:0;">
+              <button class="btn btn-tonal" onclick="exportTonePresets(false)">${h(s.toneExportPresetsBtn)}</button>
+              <button class="btn btn-outline" onclick="exportTonePresets(true)">${h(s.toneExportPresetsEmbedBtn)}</button>
+              <button class="btn btn-primary" onclick="document.getElementById('tone-preset-import-input').click()">${h(s.toneImportPresetsBtn)}</button>
+              <button class="btn btn-tonal" onclick="exportToneArrangements()">${h(s.toneExportArrangementsBtn)}</button>
+              <button class="btn btn-outline" onclick="document.getElementById('tone-arr-import-input').click()">${h(s.toneImportArrangementsBtn)}</button>
+              <input id="tone-preset-import-input" type="file" accept=".playtone,.json" class="hidden" onchange="importTonePresetsFile(this.files)">
+              <input id="tone-arr-import-input" type="file" accept=".playarr,.json" class="hidden" onchange="importToneArrangementsFile(this.files)">
+            </div>
+          </div>
         </div>
       </main>
     </div>
@@ -2066,6 +2079,57 @@ async function savePracticeStateToPhone() {
     state.studioPractice = res.state;
     await loadAllItems();
     showToast(t('toastPracticeStateSaved'));
+  } catch (e) { alert(e.message); }
+}
+
+function exportTonePresets(embed) {
+  const token = sessionStorage.getItem('mp_lan_pin') || '';
+  const qs = new URLSearchParams();
+  if (embed) qs.set('embed', '1');
+  if (token) qs.set('token', token);
+  const q = qs.toString();
+  window.location.href = '/api/tone/presets' + (q ? ('?' + q) : '');
+}
+
+function exportToneArrangements() {
+  const token = sessionStorage.getItem('mp_lan_pin') || '';
+  const qs = new URLSearchParams();
+  if (state.studioItemId != null) qs.set('trackId', String(state.studioItemId));
+  if (token) qs.set('token', token);
+  const q = qs.toString();
+  window.location.href = '/api/tone/arrangements' + (q ? ('?' + q) : '');
+}
+
+async function importTonePresetsFile(fileList) {
+  const f = fileList && fileList[0];
+  document.getElementById('tone-preset-import-input').value = '';
+  if (!f) return;
+  try {
+    const text = await f.text();
+    const res = await api('/api/tone/presets/import?select=1', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: text
+    });
+    showToast(t('toneToastPresetsImportedTpl', res.importedCount || 0, res.importedAssetsCount || 0));
+  } catch (e) { alert(e.message); }
+}
+
+async function importToneArrangementsFile(fileList) {
+  const f = fileList && fileList[0];
+  document.getElementById('tone-arr-import-input').value = '';
+  if (!f) return;
+  try {
+    const text = await f.text();
+    const path = state.studioItemId != null
+      ? ('/api/tone/arrangements/import?trackId=' + encodeURIComponent(String(state.studioItemId)))
+      : '/api/tone/arrangements/import';
+    const res = await api(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: text
+    });
+    showToast(t('toneToastArrangementsImportedTpl', res.importedCount || 0));
   } catch (e) { alert(e.message); }
 }
 
