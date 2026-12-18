@@ -94,6 +94,18 @@ class NativeAmpBridge(sampleRate: Double = 48_000.0, maxBlockSize: Int = 1024) :
             input: FloatArray,
             output: FloatArray,
         ): Boolean
+
+        @JvmStatic
+        external fun nativeProbeUsbAudioDescriptors(
+            rawDescriptors: ByteArray,
+            preferredSampleRate: Int,
+        ): String
+
+        @JvmStatic
+        external fun nativeReconnectUsbKernelDriver(
+            usbFd: Int,
+            interfaceNumber: Int,
+        ): Int
     }
 
     private val rwLock = ReentrantReadWriteLock()
@@ -135,6 +147,31 @@ class NativeAmpBridge(sampleRate: Double = 48_000.0, maxBlockSize: Int = 1024) :
         } else {
             NativeAudioStatus.unavailable("Native DSP library unavailable")
         }
+    }
+
+    fun startDirectUsbAudioStream(
+        usbFd: Int,
+        rawDescriptors: ByteArray,
+        bufferFrames: Int,
+        preferredSampleRate: Int = 48_000,
+    ): NativeAudioStatus = rwLock.read {
+        val h = handle
+        if (h != 0L) {
+            nativeStartDirectUsbAudioStream(
+                h,
+                usbFd,
+                rawDescriptors,
+                bufferFrames,
+                preferredSampleRate,
+            )
+        } else {
+            NativeAudioStatus.unavailable("Native DSP library unavailable")
+        }
+    }
+
+    fun getDirectUsbDiagnostics(): String = rwLock.read {
+        val h = handle
+        if (h != 0L) nativeGetDirectUsbDiagnostics(h) else ""
     }
 
     fun stopAudioStream() = rwLock.read {
@@ -327,6 +364,14 @@ class NativeAmpBridge(sampleRate: Double = 48_000.0, maxBlockSize: Int = 1024) :
         requestedInputPreset: Int,
         inputFlags: Int,
     ): NativeAudioStatus
+    private external fun nativeStartDirectUsbAudioStream(
+        handle: Long,
+        usbFd: Int,
+        rawDescriptors: ByteArray,
+        bufferFrames: Int,
+        preferredSampleRate: Int,
+    ): NativeAudioStatus
+    private external fun nativeGetDirectUsbDiagnostics(handle: Long): String
     private external fun nativeStopAudioStream(handle: Long)
     private external fun nativeIsAudioStreamRunning(handle: Long): Boolean
     private external fun nativeIsAudioStreamDisconnected(handle: Long): Boolean
@@ -488,6 +533,10 @@ data class NativeAudioStatus(
     val mmapQuerySupported: Boolean = false,
     val inputExclusiveResult: Int = 0,
     val outputExclusiveResult: Int = 0,
+    val directUsbActive: Boolean = false,
+    val directUsbUacVersion: Int = 0,
+    val directUsbPacketsPerUrb: Int = 0,
+    val directUsbIsoErrors: Int = 0,
 ) {
     val inputFormatLabel: String
         get() = formatLabel(inputFormatActual)
@@ -560,6 +609,10 @@ data class NativeAudioStatus(
             mmapQuerySupported = false,
             inputExclusiveResult = 0,
             outputExclusiveResult = 0,
+            directUsbActive = false,
+            directUsbUacVersion = 0,
+            directUsbPacketsPerUrb = 0,
+            directUsbIsoErrors = 0,
         )
     }
 }

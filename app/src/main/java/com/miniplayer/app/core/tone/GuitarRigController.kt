@@ -62,6 +62,9 @@ data class GuitarRigUiState(
     val tone3000Loading: Boolean = false,
     val tone3000Results: List<Tone3000ToneSummary> = emptyList(),
     val tone3000Error: String? = null,
+    val directUsbActive: Boolean = false,
+    val directUsbDevice: DirectUsbDeviceInfo? = null,
+    val directUsbStatusSummary: String = "",
 ) {
     val builtInPresets: List<TonePreset>
         get() = presets.filter { it.isBuiltIn }
@@ -123,6 +126,8 @@ class GuitarRigController(
     private val meterPollIntervalMs: Long = 33L,
     private val inputEffectGuard: InputEffectGuardPort =
         context?.let { AndroidInputEffectGuard(it) } ?: NoOpInputEffectGuard,
+    private val directUsbPort: DirectUsbAudioPort =
+        context?.let { AndroidDirectUsbAudioHost(it) } ?: NoOpDirectUsbAudioPort,
 ) {
     private val _uiState: MutableStateFlow<GuitarRigUiState>
     val uiState: StateFlow<GuitarRigUiState>
@@ -153,6 +158,11 @@ class GuitarRigController(
     @Volatile private var activeStreamInputPresetActual: Int = 0
     @Volatile private var activeStreamInputSessionId: Int = 0
     @Volatile private var activeStreamOutputExclusive: Boolean = false
+    @Volatile private var directUsbSessionActive: Boolean = false
+    @Volatile private var directUsbOpening: Boolean = false
+    @Volatile private var activeDirectUsbHandle: DirectUsbConnectionHandle? = null
+    @Volatile private var lastDirectUsbDiagLine: String = ""
+    @Volatile private var directUsbPermissionRequestedForDeviceId: Int = -1
     private val streamOpGen = AtomicLong(0L)
     @Volatile private var streamRebuildPending: Boolean = false
     private var consecutiveHalClipPolls: Int = 0
@@ -214,6 +224,9 @@ class GuitarRigController(
         routeMonitor.startMonitoring {
             scope.launch { onSystemAudioRouteChanged() }
         }
+        directUsbPort.startDetachMonitoring { detachedDeviceId ->
+            scope.launch { onDirectUsbPhysicallyDetached(detachedDeviceId) }
+        }
 
         refreshAudioRoute(autoRecognizeInterface = true)
         preloadBuiltInAuditionSamples()
@@ -236,11 +249,7 @@ class GuitarRigController(
                 streamOpGen.incrementAndGet()
                 streamRebuildPending = false
                 scope.launch(audioControlDispatcher) {
-                    inputEffectGuard.release()
-                    ampEngine.stopAudioStream()
-                    activeStreamLiveInput = null
-                    activeStreamInputSessionId = 0
-                    activeStreamOutputExclusive = false
+                    stopAllStreamsOnAudioControl()
                 }
             }
         } else {
@@ -307,12 +316,12 @@ class GuitarRigController(
                 .map { it.isPlaying }
                 .distinctUntilChanged()
                 .collect { playing ->
-                    // If the AAudio output stream is currently EXCLUSIVE, yield to SHARED
-                    // when a Practice Mode backing track starts playing so both mix cleanly.
-                    if (playing && activeStreamOutputExclusive && activeStreamLiveInput != null) {
+                    // If the output stream is EXCLUSIVE or Direct USB (which detaches snd-usb-audio),
+                    // yield back to SHARED AAudio when a Practice Mode backing track starts playing.
+                    if (playing && (activeStreamOutputExclusive || directUsbSessionActive) && activeStreamLiveInput != null) {
                         AppDiagLog.log(
                             AppDiagLog.TAG_GUITAR,
-                            "exclusiveOutputYield backingPlay=true live=${activeStreamLiveInput}",
+                            "exclusiveOutputYield backingPlay=true live=$activeStreamLiveInput directUsb=$directUsbSessionActive",
                         )
                         if (activeStreamLiveInput == true) {
                             engageLiveStream(forceRebuild = true)
@@ -1064,18 +1073,30 @@ class GuitarRigController(
         pushDSPParams()
         val streamConfigChanged = old.bufferFrames != updated.bufferFrames ||
             old.allowSpeakerOverride != updated.allowSpeakerOverride ||
-            old.inputPreset != updated.inputPreset
+            old.inputPreset != updated.inputPreset ||
+            old.experimentalDirectUsb != updated.experimentalDirectUsb
         if (streamConfigChanged) {
             AppDiagLog.log(
                 AppDiagLog.TAG_GUITAR,
                 "ioSettingsChanged buf=${updated.bufferFrames}f allowSpk=${updated.allowSpeakerOverride} " +
-                    "inPreset=${updated.inputPreset.wireName} iface=${updated.interfacePreset.wireName} " +
+                    "inPreset=${updated.inputPreset.wireName} directUsb=${updated.experimentalDirectUsb} " +
+                    "iface=${updated.interfacePreset.wireName} " +
                     "inCh=${updated.inputChannel} inGainDb=${String.format(Locale.US, "%.1f", updated.inputGainDb)} " +
                     "live=${_uiState.value.liveMonitorEnabled}",
             )
         }
         val curState = _uiState.value
         val needsLiveInput = curState.liveMonitorEnabled || curState.isRecordingDI || curState.tunerVisible
+        if (!old.experimentalDirectUsb && updated.experimentalDirectUsb) {
+            directUsbPermissionRequestedForDeviceId = -1
+            val dev = directUsbPort.findAudioDevice(curState.routeSummary.inputName)
+            _uiState.update { it.copy(directUsbDevice = dev) }
+            if (dev != null && !dev.hasPermission && !needsLiveInput) {
+                requestDirectUsbPermission(dev.deviceId)
+            }
+        } else if (old.experimentalDirectUsb && !updated.experimentalDirectUsb) {
+            _uiState.update { it.copy(directUsbStatusSummary = "") }
+        }
         if (needsLiveInput && streamConfigChanged) {
             scope.launch { engageLiveStream(forceRebuild = true) }
         }
@@ -1326,14 +1347,92 @@ class GuitarRigController(
         clearInputClipLatch()
     }
 
-    // MARK: - AAudio Stream Engagement & Disconnect / Reroute State Machine (§2.4)
+    // MARK: - AAudio & Experimental Tier-0 Direct USB Stream Engagement (§2.4)
+
+    fun requestDirectUsbPermission(deviceId: Int? = null) {
+        val target = deviceId ?: directUsbPort.findAudioDevice(_uiState.value.routeSummary.inputName)?.deviceId
+            ?: return
+        directUsbPermissionRequestedForDeviceId = target
+        directUsbPort.requestPermission(target) { granted ->
+            scope.launch {
+                val dev = directUsbPort.findAudioDevice(_uiState.value.routeSummary.inputName)
+                _uiState.update { it.copy(directUsbDevice = dev) }
+                AppDiagLog.log(
+                    AppDiagLog.TAG_GUITAR,
+                    "directUsbPermission devId=$target granted=$granted",
+                )
+                if (!granted) {
+                    emitNotice(ToneNotice.DirectUsbPermissionDenied)
+                } else {
+                    val cur = _uiState.value
+                    val needsLive = cur.liveMonitorEnabled || cur.isRecordingDI || cur.tunerVisible
+                    if (needsLive && cur.ioSettings.experimentalDirectUsb) {
+                        engageLiveStream(forceRebuild = true)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopAllStreamsOnAudioControl(keepTransitionGuard: Boolean = false): Boolean {
+        inputEffectGuard.release()
+        ampEngine.stopAudioStream()
+        val handle = activeDirectUsbHandle
+        activeDirectUsbHandle = null
+        val wasDirect = handle != null || directUsbSessionActive
+        directUsbSessionActive = false
+        if (!keepTransitionGuard) {
+            directUsbOpening = false
+        }
+        if (handle != null) {
+            runCatching { handle.close() }
+        }
+        activeStreamLiveInput = null
+        activeStreamInputSessionId = 0
+        activeStreamOutputExclusive = false
+        return wasDirect
+    }
+
+    private suspend fun waitForAlsaUsbReattach(
+        opGen: Long,
+        fallbackRoute: AudioRouteSummary,
+    ): AudioRouteSummary {
+        var latest = routeMonitor.queryRoute(null).summary
+        if (routeDebounceMs <= 0L) return latest
+        // Poll up to 800 ms in 50 ms increments until Linux `snd-usb-audio` re-exposes
+        // both input and wired-safe USB output to Android AudioManager.
+        var elapsed = 0L
+        while (elapsed < 800L && streamOpGen.get() == opGen) {
+            if (latest.isUSBInterface && latest.isWiredSafeOutput && !latest.isBuiltInSpeaker) {
+                return latest
+            }
+            delay(50L)
+            elapsed += 50L
+            latest = routeMonitor.queryRoute(null).summary
+        }
+        return if (streamOpGen.get() == opGen) latest else fallbackRoute
+    }
+
+    private sealed class DirectUsbEngageOutcome {
+        data object NotAttempted : DirectUsbEngageOutcome()
+        data class Active(val device: DirectUsbDeviceInfo) : DirectUsbEngageOutcome()
+        data class NeedPermission(val device: DirectUsbDeviceInfo) : DirectUsbEngageOutcome()
+        data class Fallback(val reason: String) : DirectUsbEngageOutcome()
+    }
+
+    private data class LiveEngageResult(
+        val status: NativeAudioStatus,
+        val fxSummary: String,
+        val directOutcome: DirectUsbEngageOutcome,
+        val resolvedRoute: AudioRouteSummary,
+    )
 
     private suspend fun engageLiveStream(forceRebuild: Boolean) {
         // Strict foreground-only FGS start (Amendment A1 / §2.5)
         if (!isAppInForeground && !fgsController.isRunning) {
             AppDiagLog.log(AppDiagLog.TAG_GUITAR, "engageLiveStream blocked: background without active FGS")
             _uiState.update {
-                it.copy(liveMonitorEnabled = false, isRecordingDI = false, tunerVisible = false)
+                it.copy(liveMonitorEnabled = false, isRecordingDI = false, tunerVisible = false, directUsbActive = false)
             }
             pushDSPParams()
             emitNotice(ToneNotice.MicFgsStartBlocked)
@@ -1344,7 +1443,7 @@ class GuitarRigController(
             if (!started) {
                 AppDiagLog.log(AppDiagLog.TAG_GUITAR, "engageLiveStream blocked: FGS start failed")
                 _uiState.update {
-                    it.copy(liveMonitorEnabled = false, isRecordingDI = false, tunerVisible = false)
+                    it.copy(liveMonitorEnabled = false, isRecordingDI = false, tunerVisible = false, directUsbActive = false)
                 }
                 pushDSPParams()
                 emitNotice(ToneNotice.MicFgsStartBlocked)
@@ -1352,19 +1451,27 @@ class GuitarRigController(
             }
         }
 
-        val route = _uiState.value.routeSummary
+        val initialRoute = _uiState.value.routeSummary
         val bufFrames = _uiState.value.ioSettings.bufferFrames
-        val reqInCh = route.inputChannelCount.coerceIn(1, 16)
         val reqInPreset = _uiState.value.ioSettings.inputPreset.aaudioValue
-        val allowExclusiveOutput = !(playbackPort?.playbackSnapshot?.value?.isPlaying == true)
-        val inputFlags = computeInputFlags(route, allowExclusiveOutput = allowExclusiveOutput)
+        val backingPlaying = playbackPort?.playbackSnapshot?.value?.isPlaying == true
+        val allowExclusiveOutput = !backingPlaying
+        val directUsbEnabled = _uiState.value.ioSettings.experimentalDirectUsb
+        val usbDeviceHint = directUsbPort.findAudioDevice(initialRoute.inputName)
+        val wantDirectUsb = directUsbEnabled &&
+            !backingPlaying &&
+            (initialRoute.isUSBInterface || directUsbSessionActive || usbDeviceHint != null)
+
         val alreadyRunningSame = !forceRebuild &&
             activeStreamLiveInput == true &&
             ampEngine.isAudioStreamRunning() &&
             !ampEngine.isAudioStreamDisconnected() &&
-            activeStreamInputDeviceId == route.inputDeviceId &&
-            activeStreamOutputDeviceId == route.outputDeviceId &&
-            activeStreamInputPreset == reqInPreset
+            directUsbSessionActive == wantDirectUsb &&
+            (directUsbSessionActive || (
+                activeStreamInputDeviceId == initialRoute.inputDeviceId &&
+                    activeStreamOutputDeviceId == initialRoute.outputDeviceId &&
+                    activeStreamInputPreset == reqInPreset
+                ))
 
         if (alreadyRunningSame) {
             startMeterLoopIfNeeded()
@@ -1374,48 +1481,156 @@ class GuitarRigController(
         val opGen = streamOpGen.incrementAndGet()
         streamRebuildPending = true
         lastRecordingConfigSummary = ""
-        val (status, fxSummary) = withContext(audioControlDispatcher) {
-            inputEffectGuard.release()
-            ampEngine.stopAudioStream()
-            if (streamOpGen.get() != opGen) {
-                activeStreamLiveInput = null
-                activeStreamInputSessionId = 0
-                activeStreamOutputExclusive = false
-                return@withContext NativeAudioStatus.unavailable() to ""
+        val result = withContext(audioControlDispatcher) {
+            directUsbOpening = true
+            try {
+                val wasDirect = stopAllStreamsOnAudioControl(keepTransitionGuard = true)
+                if (streamOpGen.get() != opGen) {
+                    return@withContext LiveEngageResult(
+                        NativeAudioStatus.unavailable(),
+                        "",
+                        DirectUsbEngageOutcome.NotAttempted,
+                        initialRoute,
+                    )
+                }
+
+                var directOutcome: DirectUsbEngageOutcome = DirectUsbEngageOutcome.NotAttempted
+                var needAlsaReattachDelay = wasDirect
+
+                if (wantDirectUsb) {
+                    when (val openRes = directUsbPort.openForDirectAudio(initialRoute.inputName)) {
+                        is DirectUsbOpenResult.Opened -> {
+                            val handle = openRes.handle
+                            val usbStatus = ampEngine.startDirectUsbAudioStream(
+                                usbFd = handle.fd,
+                                rawDescriptors = handle.rawDescriptors,
+                                bufferFrames = bufFrames,
+                                preferredSampleRate = 48_000,
+                            )
+                            val diag = ampEngine.getDirectUsbDiagnostics()
+                            if (usbStatus.running && streamOpGen.get() == opGen) {
+                                activeDirectUsbHandle = handle
+                                directUsbSessionActive = true
+                                lastDirectUsbDiagLine =
+                                    "ACTIVE dev=${handle.device.productName}(${handle.device.vidPidHex}) " +
+                                        "claim=[${handle.claimedInterfacesSummary}] $diag"
+                                val directRoute = buildDirectUsbRouteSummary(handle, usbStatus)
+                                return@withContext LiveEngageResult(
+                                    status = usbStatus,
+                                    fxSummary = "directUsb(uac=${usbStatus.directUsbUacVersion},pkts=${usbStatus.directUsbPacketsPerUrb})",
+                                    directOutcome = DirectUsbEngageOutcome.Active(handle.device),
+                                    resolvedRoute = directRoute,
+                                )
+                            } else {
+                                ampEngine.stopAudioStream()
+                                runCatching { handle.close() }
+                                needAlsaReattachDelay = true
+                                if (streamOpGen.get() != opGen) {
+                                    return@withContext LiveEngageResult(
+                                        NativeAudioStatus.unavailable(),
+                                        "",
+                                        DirectUsbEngageOutcome.NotAttempted,
+                                        initialRoute,
+                                    )
+                                }
+                                val reason = usbStatus.errorMessage.ifBlank { "Direct USB ISO start failed" }
+                                lastDirectUsbDiagLine =
+                                    "FALLBACK dev=${handle.device.productName}(${handle.device.vidPidHex}) " +
+                                        "claim=[${handle.claimedInterfacesSummary}] reason=\"$reason\" $diag"
+                                AppDiagLog.log(AppDiagLog.TAG_GUITAR, "directUsbFallback $lastDirectUsbDiagLine")
+                                directOutcome = DirectUsbEngageOutcome.Fallback(reason)
+                            }
+                        }
+
+                        is DirectUsbOpenResult.PermissionRequired -> {
+                            lastDirectUsbDiagLine =
+                                "PERMISSION_REQUIRED dev=${openRes.device.productName}(${openRes.device.vidPidHex})"
+                            AppDiagLog.log(AppDiagLog.TAG_GUITAR, "directUsb $lastDirectUsbDiagLine")
+                            directOutcome = DirectUsbEngageOutcome.NeedPermission(openRes.device)
+                        }
+
+                        is DirectUsbOpenResult.Unavailable -> {
+                            if (openRes.detachedKernel) needAlsaReattachDelay = true
+                            lastDirectUsbDiagLine = "UNAVAILABLE reason=\"${openRes.reason}\""
+                            AppDiagLog.log(AppDiagLog.TAG_GUITAR, "directUsb $lastDirectUsbDiagLine")
+                            directOutcome = DirectUsbEngageOutcome.Fallback(openRes.reason)
+                        }
+                    }
+                } else if (directUsbEnabled && backingPlaying && (initialRoute.isUSBInterface || wasDirect)) {
+                    lastDirectUsbDiagLine = "YIELD_FOR_BACKING_TRACK"
+                    directOutcome = DirectUsbEngageOutcome.Fallback("Backing track active (AAudio SHARED)")
+                }
+
+                val effectiveRoute = if (needAlsaReattachDelay) {
+                    waitForAlsaUsbReattach(opGen, initialRoute)
+                } else {
+                    initialRoute
+                }
+                if (streamOpGen.get() != opGen) {
+                    return@withContext LiveEngageResult(
+                        NativeAudioStatus.unavailable(),
+                        "",
+                        directOutcome,
+                        effectiveRoute,
+                    )
+                }
+                val unsafeFallback = (effectiveRoute.isBuiltInSpeaker || !effectiveRoute.isWiredSafeOutput) &&
+                    !_uiState.value.ioSettings.allowSpeakerOverride
+                if (needAlsaReattachDelay && unsafeFallback) {
+                    AppDiagLog.log(
+                        AppDiagLog.TAG_GUITAR,
+                        "directUsbFallbackAborted unsafeRouteAfterReattach out=\"${effectiveRoute.outputName}\"",
+                    )
+                    return@withContext LiveEngageResult(
+                        NativeAudioStatus.unavailable("USB audio interface did not re-attach to system audio"),
+                        "",
+                        directOutcome,
+                        effectiveRoute,
+                    )
+                }
+                val reqInCh = effectiveRoute.inputChannelCount.coerceIn(1, 16)
+                val inputFlags = computeInputFlags(effectiveRoute, allowExclusiveOutput = allowExclusiveOutput)
+                val started = ampEngine.startAudioStream(
+                    liveInput = true,
+                    inputDeviceId = effectiveRoute.inputDeviceId,
+                    outputDeviceId = effectiveRoute.outputDeviceId,
+                    bufferFrames = bufFrames,
+                    requestedInputChannels = reqInCh,
+                    requestedInputPreset = reqInPreset,
+                    inputFlags = inputFlags,
+                )
+                if (!started.running) {
+                    return@withContext LiveEngageResult(started, "", directOutcome, effectiveRoute)
+                }
+                if (streamOpGen.get() != opGen) {
+                    // Superseded by a concurrent stop/rebuild while opening streams; tear down immediately.
+                    stopAllStreamsOnAudioControl()
+                    return@withContext LiveEngageResult(
+                        NativeAudioStatus.unavailable(),
+                        "",
+                        directOutcome,
+                        effectiveRoute,
+                    )
+                }
+                val fx = if (started.inputSessionId > 0) {
+                    inputEffectGuard.attachAndDisable(started.inputSessionId)
+                } else {
+                    "sid=0(mmap=${if (started.inputMMapUsed) 1 else 0},excl=${if (started.inputSharingExclusive) 1 else 0})"
+                }
+                LiveEngageResult(started, fx, directOutcome, effectiveRoute)
+            } finally {
+                directUsbOpening = false
             }
-            val started = ampEngine.startAudioStream(
-                liveInput = true,
-                inputDeviceId = route.inputDeviceId,
-                outputDeviceId = route.outputDeviceId,
-                bufferFrames = bufFrames,
-                requestedInputChannels = reqInCh,
-                requestedInputPreset = reqInPreset,
-                inputFlags = inputFlags,
-            )
-            if (!started.running) {
-                return@withContext started to ""
-            }
-            if (streamOpGen.get() != opGen) {
-                // Superseded by a concurrent stop/rebuild while opening streams; tear down immediately.
-                inputEffectGuard.release()
-                ampEngine.stopAudioStream()
-                activeStreamLiveInput = null
-                activeStreamInputSessionId = 0
-                activeStreamOutputExclusive = false
-                return@withContext NativeAudioStatus.unavailable() to ""
-            }
-            val fx = if (started.inputSessionId > 0) {
-                inputEffectGuard.attachAndDisable(started.inputSessionId)
-            } else {
-                "sid=0(mmap=${if (started.inputMMapUsed) 1 else 0},excl=${if (started.inputSharingExclusive) 1 else 0})"
-            }
-            started to fx
         }
 
         if (streamOpGen.get() != opGen) {
             return
         }
         streamRebuildPending = false
+
+        val status = result.status
+        val fxSummary = result.fxSummary
+        val route = result.resolvedRoute
 
         if (status.running) {
             activeStreamLiveInput = true
@@ -1434,39 +1649,97 @@ class GuitarRigController(
             }
             clearInputClipLatch()
             lastInputEffectsSummary = fxSummary
+            val inputFlags = computeInputFlags(route, allowExclusiveOutput = allowExclusiveOutput)
             AppDiagLog.log(
                 AppDiagLog.TAG_GUITAR,
-                "inputSession dev=${status.inputDeviceIdActual}(req=${route.inputDeviceId}) " +
+                "inputSession tier=${if (status.directUsbActive) "DIRECT_USB" else "AAUDIO"} " +
+                    "dev=${status.inputDeviceIdActual}(req=${route.inputDeviceId}) " +
                     "sharing=in:${if (status.inputSharingExclusive) "EXCL" else "SHARED"},out:${if (status.outputSharingExclusive) "EXCL" else "SHARED"} " +
                     "mmap=in:${if (status.inputMMapUsed) 1 else 0},out:${if (status.outputMMapUsed) 1 else 0}(api=${if (status.mmapQuerySupported) 1 else 0}) " +
                     "exclRc=in:${status.inputExclusiveResult},out:${status.outputExclusiveResult} " +
+                    "directUsb=(active=${if (status.directUsbActive) 1 else 0},uac=${status.directUsbUacVersion},pkts=${status.directUsbPacketsPerUrb}) " +
                     "preset=${status.inputPresetLabel}(req=${_uiState.value.ioSettings.inputPreset.wireName}) " +
                     "fmt=in:${status.inputFormatLabel}(hw=${status.inputHardwareFormatLabel}),out:${status.outputFormatLabel}(hw=${status.outputHardwareFormatLabel}) " +
                     "buf=in:${status.inputBufferFrames},out:${status.outputBufferFrames} " +
                     "enc=[${route.inputEncodingsSummary.ifEmpty { "unknown" }}] " +
                     "unprocProp=${route.unprocessedInputSupported} flags=$inputFlags fx=($fxSummary)",
             )
+            when (val out = result.directOutcome) {
+                is DirectUsbEngageOutcome.Active -> {
+                    val bitDepth = when (status.inputFormatActual) {
+                        3 -> 24
+                        4 -> 32
+                        else -> 16
+                    }
+                    val srKhzLabel = formatSampleRateKhz(status.sampleRate)
+                    _uiState.update {
+                        it.copy(
+                            directUsbActive = true,
+                            directUsbDevice = out.device,
+                            directUsbStatusSummary = "Tier 0 UAC${status.directUsbUacVersion} · ${bitDepth}-bit / $srKhzLabel kHz · ${status.directUsbPacketsPerUrb}ms URB",
+                        )
+                    }
+                    emitNotice(ToneNotice.DirectUsbActive(out.device.productName, bitDepth, status.sampleRate))
+                }
+
+                is DirectUsbEngageOutcome.NeedPermission -> {
+                    _uiState.update {
+                        it.copy(
+                            directUsbActive = false,
+                            directUsbDevice = out.device,
+                            directUsbStatusSummary = "USB permission required (${out.device.productName})",
+                        )
+                    }
+                    if (directUsbPermissionRequestedForDeviceId != out.device.deviceId) {
+                        requestDirectUsbPermission(out.device.deviceId)
+                    }
+                }
+
+                is DirectUsbEngageOutcome.Fallback -> {
+                    _uiState.update {
+                        it.copy(
+                            directUsbActive = false,
+                            directUsbStatusSummary = out.reason,
+                        )
+                    }
+                    if (!backingPlaying) {
+                        emitNotice(ToneNotice.DirectUsbFallback(out.reason))
+                    }
+                }
+
+                DirectUsbEngageOutcome.NotAttempted -> {
+                    _uiState.update { it.copy(directUsbActive = false) }
+                }
+            }
             // AudioFlinger registers activeRecordingConfigurations asynchronously right after
-            // requestStart(); capture a snapshot shortly afterward for ground-truth diagnostics.
-            val sidForProbe = status.inputSessionId
-            scope.launch(ioDispatcher) {
-                delay(150L)
-                if (streamOpGen.get() == opGen &&
-                    activeStreamLiveInput == true &&
-                    activeStreamInputSessionId == sidForProbe
-                ) {
-                    val recSummary = inputEffectGuard.describeActiveRecording(sidForProbe)
-                    lastRecordingConfigSummary = recSummary
-                    AppDiagLog.log(AppDiagLog.TAG_GUITAR, "recConfig $recSummary")
+            // requestStart(); capture a snapshot shortly afterward for AAudio diagnostics.
+            if (!status.directUsbActive) {
+                val sidForProbe = status.inputSessionId
+                scope.launch(ioDispatcher) {
+                    delay(150L)
+                    if (streamOpGen.get() == opGen &&
+                        activeStreamLiveInput == true &&
+                        !directUsbSessionActive &&
+                        activeStreamInputSessionId == sidForProbe
+                    ) {
+                        val recSummary = inputEffectGuard.describeActiveRecording(sidForProbe)
+                        lastRecordingConfigSummary = recSummary
+                        AppDiagLog.log(AppDiagLog.TAG_GUITAR, "recConfig $recSummary")
+                    }
                 }
             }
             refreshAudioRoute(autoRecognizeInterface = false, status = status)
             reloadAssetsIfSampleRateChanged(status.sampleRate.toDouble())
             startMeterLoopIfNeeded()
             // Close the race where backing-track playback started while startAudioStream()
-            // was opening an EXCLUSIVE output stream: immediately yield to SHARED.
-            if (status.outputSharingExclusive && playbackPort?.playbackSnapshot?.value?.isPlaying == true) {
-                AppDiagLog.log(AppDiagLog.TAG_GUITAR, "backingTrackStartedMidOpen yieldExclusive->SHARED mode=live")
+            // was opening an EXCLUSIVE / Direct USB stream: immediately yield to AAudio SHARED.
+            if ((status.outputSharingExclusive || status.directUsbActive) &&
+                playbackPort?.playbackSnapshot?.value?.isPlaying == true
+            ) {
+                AppDiagLog.log(
+                    AppDiagLog.TAG_GUITAR,
+                    "backingTrackStartedMidOpen yieldToAAudioShared mode=live directUsb=${status.directUsbActive}",
+                )
                 engageLiveStream(forceRebuild = true)
             }
         } else {
@@ -1474,13 +1747,32 @@ class GuitarRigController(
             activeStreamInputSessionId = 0
             activeStreamOutputExclusive = false
             fgsController.stop()
-            _uiState.update { it.copy(liveMonitorEnabled = false, isRecordingDI = false) }
+            _uiState.update { it.copy(liveMonitorEnabled = false, isRecordingDI = false, directUsbActive = false) }
             pushDSPParams()
             if (status.errorMessage.isNotBlank()) {
                 emitNotice(ToneNotice.RawError(status.errorMessage))
             }
         }
     }
+
+    private fun buildDirectUsbRouteSummary(
+        handle: DirectUsbConnectionHandle,
+        status: NativeAudioStatus,
+    ): AudioRouteSummary = AudioRouteSummary(
+        inputName = "USB Direct - ${handle.device.productName}",
+        outputName = "USB Direct - ${handle.device.productName}",
+        isUSBInterface = true,
+        isWiredSafeOutput = true,
+        isBuiltInSpeaker = false,
+        sampleRateHz = if (status.sampleRate > 1000) status.sampleRate.toDouble() else 48_000.0,
+        roundTripLatencyMs = status.estimatedRoundTripLatencyMs,
+        inputChannelCount = status.inputChannels.coerceIn(1, 16),
+        inputDeviceId = handle.device.deviceId,
+        outputDeviceId = handle.device.deviceId,
+        inputSupportsHighResPcm = status.inputFormatActual == 3 || status.inputFormatActual == 4,
+        unprocessedInputSupported = true,
+        inputEncodingsSummary = status.inputFormatLabel,
+    )
 
     private suspend fun engageOfflineAuditionStream(forceRebuild: Boolean = false) {
         if (!isAppInForeground) return
@@ -1499,23 +1791,30 @@ class GuitarRigController(
         }
 
         val opGen = streamOpGen.incrementAndGet()
-        val status = withContext(audioControlDispatcher) {
-            inputEffectGuard.release()
-            ampEngine.stopAudioStream()
-            if (streamOpGen.get() != opGen) {
-                activeStreamLiveInput = null
-                activeStreamInputSessionId = 0
-                activeStreamOutputExclusive = false
-                return@withContext NativeAudioStatus.unavailable()
+        val (status, resolvedOutDeviceId) = withContext(audioControlDispatcher) {
+            directUsbOpening = true
+            try {
+                val wasDirect = stopAllStreamsOnAudioControl(keepTransitionGuard = true)
+                val effectiveRoute = if (wasDirect) {
+                    waitForAlsaUsbReattach(opGen, route)
+                } else {
+                    route
+                }
+                if (streamOpGen.get() != opGen) {
+                    return@withContext NativeAudioStatus.unavailable() to 0
+                }
+                val effectiveFlags = computeInputFlags(effectiveRoute, allowExclusiveOutput = allowExclusiveOutput)
+                ampEngine.startAudioStream(
+                    liveInput = false,
+                    inputDeviceId = 0,
+                    outputDeviceId = effectiveRoute.outputDeviceId,
+                    bufferFrames = bufFrames,
+                    requestedInputChannels = 0,
+                    inputFlags = effectiveFlags,
+                ) to effectiveRoute.outputDeviceId
+            } finally {
+                directUsbOpening = false
             }
-            ampEngine.startAudioStream(
-                liveInput = false,
-                inputDeviceId = 0,
-                outputDeviceId = route.outputDeviceId,
-                bufferFrames = bufFrames,
-                requestedInputChannels = 0,
-                inputFlags = inputFlags,
-            )
         }
 
         if (streamOpGen.get() != opGen) {
@@ -1525,7 +1824,7 @@ class GuitarRigController(
         if (status.running) {
             activeStreamLiveInput = false
             activeStreamInputDeviceId = 0
-            activeStreamOutputDeviceId = route.outputDeviceId
+            activeStreamOutputDeviceId = resolvedOutDeviceId
             activeStreamInputSessionId = 0
             activeStreamOutputExclusive = status.outputSharingExclusive
             refreshAudioRoute(autoRecognizeInterface = false, status = status)
@@ -1563,12 +1862,9 @@ class GuitarRigController(
         stopMeterLoop()
         streamOpGen.incrementAndGet()
         streamRebuildPending = false
+        _uiState.update { it.copy(directUsbActive = false) }
         scope.launch(audioControlDispatcher) {
-            inputEffectGuard.release()
-            ampEngine.stopAudioStream()
-            activeStreamLiveInput = null
-            activeStreamInputSessionId = 0
-            activeStreamOutputExclusive = false
+            stopAllStreamsOnAudioControl()
         }
     }
 
@@ -1588,10 +1884,29 @@ class GuitarRigController(
 
     fun refreshAudioRoute(autoRecognizeInterface: Boolean, status: NativeAudioStatus? = null) {
         val effectiveStatus = status ?: if (activeStreamLiveInput != null) ampEngine.getAudioStatus() else null
+        val directHandle = activeDirectUsbHandle
+        if (directUsbSessionActive && directHandle != null && effectiveStatus != null && effectiveStatus.directUsbActive) {
+            val directSummary = buildDirectUsbRouteSummary(directHandle, effectiveStatus)
+            _uiState.update {
+                it.copy(
+                    routeSummary = directSummary,
+                    directUsbActive = true,
+                    directUsbDevice = directHandle.device,
+                )
+            }
+            return
+        }
         val query = routeMonitor.queryRoute(effectiveStatus)
         preferredUsbOutputDevice = query.preferredUsbOutputDevice
         playbackPort?.setPreferredAudioDevice(query.preferredUsbOutputDevice)
-        _uiState.update { it.copy(routeSummary = query.summary) }
+        val usbDev = directUsbPort.findAudioDevice(query.summary.inputName)
+        _uiState.update {
+            it.copy(
+                routeSummary = query.summary,
+                directUsbActive = false,
+                directUsbDevice = usbDev,
+            )
+        }
 
         if (autoRecognizeInterface && query.summary.isUSBInterface) {
             val lower = "${query.summary.inputName} ${query.summary.outputName}".lowercase(Locale.ROOT)
@@ -1618,7 +1933,38 @@ class GuitarRigController(
         }
     }
 
+    private fun onDirectUsbPhysicallyDetached(detachedDeviceId: Int) {
+        val activeHandle = activeDirectUsbHandle
+        val shouldTearDown = when {
+            activeHandle != null -> detachedDeviceId <= 0 || detachedDeviceId == activeHandle.device.deviceId
+            directUsbOpening -> detachedDeviceId <= 0 ||
+                directUsbPort.findAudioDevice(_uiState.value.routeSummary.inputName) == null
+            else -> false
+        }
+        if (shouldTearDown) {
+            AppDiagLog.log(
+                AppDiagLog.TAG_GUITAR,
+                "directUsbPhysicallyDetached devId=$detachedDeviceId active=${activeHandle?.device?.deviceId ?: -1}",
+            )
+            onSystemAudioRouteChanged(forceDisconnected = true)
+        } else {
+            val dev = directUsbPort.findAudioDevice(_uiState.value.routeSummary.inputName)
+            _uiState.update { it.copy(directUsbDevice = dev) }
+        }
+    }
+
     internal fun onSystemAudioRouteChanged(forceDisconnected: Boolean = false) {
+        // Claiming USB Audio interfaces detaches Linux `snd-usb-audio`, which causes Android
+        // AudioManager to fire `onAudioDevicesRemoved`. Ignore those synthetic ALSA removals
+        // while Direct USB is intentionally opening or running; real unplugs arrive via
+        // ACTION_USB_DEVICE_DETACHED or ENODEV (`forceDisconnected = true`).
+        if (!forceDisconnected && (directUsbOpening || directUsbSessionActive)) {
+            AppDiagLog.log(
+                AppDiagLog.TAG_GUITAR,
+                "routeChangeIgnoredDuringDirectUsb opening=$directUsbOpening active=$directUsbSessionActive",
+            )
+            return
+        }
         val prevRoute = _uiState.value.routeSummary
         val query = routeMonitor.queryRoute(null)
         val newRoute = query.summary
@@ -1642,6 +1988,7 @@ class GuitarRigController(
                     routeSummary = newRoute,
                     liveMonitorEnabled = false,
                     feedbackSafetyBlocked = true,
+                    directUsbActive = false,
                 )
             }
             pushDSPParams()
@@ -1655,18 +2002,16 @@ class GuitarRigController(
             usbAutoPadApplied = false
             usbAutoPadDeviceId = 0
             consecutiveHotUsbPolls = 0
+            directUsbPermissionRequestedForDeviceId = -1
         }
 
         // Teardown immediately on audioControlDispatcher when stream was running
-        if (activeStreamLiveInput != null || disconnected) {
+        if (activeStreamLiveInput != null || disconnected || directUsbSessionActive) {
             streamOpGen.incrementAndGet()
             streamRebuildPending = false
+            _uiState.update { it.copy(directUsbActive = false) }
             scope.launch(audioControlDispatcher) {
-                inputEffectGuard.release()
-                ampEngine.stopAudioStream()
-                activeStreamLiveInput = null
-                activeStreamInputSessionId = 0
-                activeStreamOutputExclusive = false
+                stopAllStreamsOnAudioControl()
             }
         }
 
@@ -1923,9 +2268,10 @@ class GuitarRigController(
         if (m.limiterActive) diagWindowLimHit = true
 
         // Detect pre-app OS/HAL brickwall limiting (crushed crest factor pinned at >= -0.58 dBFS).
+        // Skip OEM HAL heuristics when Tier-0 Direct USB is active (HAL is bypassed).
         var halPreClipLatched = _telemetry.value.halPreClipActive
         var triggeredAutoFallback = false
-        if (activeStreamLiveInput == true && !streamRebuildPending && s.routeSummary.isUSBInterface) {
+        if (activeStreamLiveInput == true && !streamRebuildPending && !directUsbSessionActive && s.routeSummary.isUSBInterface) {
             if (m.rawInputPeakLinear >= 0.935f && m.rawInputRmsLinear >= 0.20f) {
                 consecutiveHalClipPolls++
                 if (consecutiveHalClipPolls >= 2) {
@@ -2136,6 +2482,19 @@ class GuitarRigController(
                 "buf=in:${status.inputBufferFrames},out:${status.outputBufferFrames} " +
                 "xruns=in:${status.inputXRuns},out:${status.outputXRuns} underruns=${status.ringUnderruns} overruns=${status.ringOverruns}",
         )
+        if (s.ioSettings.experimentalDirectUsb ||
+            status.directUsbActive ||
+            lastDirectUsbDiagLine.isNotBlank() ||
+            s.directUsbDevice != null
+        ) {
+            lines.add(
+                "DirectUsb: enabled=${s.ioSettings.experimentalDirectUsb} active=${status.directUsbActive} " +
+                    "uac=${status.directUsbUacVersion} pkts=${status.directUsbPacketsPerUrb} " +
+                    "isoErr=${status.directUsbIsoErrors} " +
+                    "dev=${s.directUsbDevice?.let { "${it.productName}(${it.vidPidHex},perm=${it.hasPermission})" } ?: "none"} " +
+                    "detail=(${lastDirectUsbDiagLine.ifBlank { ampEngine.getDirectUsbDiagnostics().ifBlank { "--" } }})",
+            )
+        }
         if (lastInputEffectsSummary.isNotBlank() || lastRecordingConfigSummary.isNotBlank()) {
             lines.add(
                 "InputEffects: fx=(${lastInputEffectsSummary.ifBlank { "--" }}) " +
@@ -2552,6 +2911,13 @@ class GuitarRigController(
     }
 
     companion object {
+        internal fun formatSampleRateKhz(sampleRateHz: Int): String =
+            if (sampleRateHz % 1000 == 0) {
+                (sampleRateHz / 1000).toString()
+            } else {
+                String.format(Locale.US, "%.1f", sampleRateHz / 1000.0)
+            }
+
         internal fun deriveStageLabel(toneTitle: String, variant: Tone3000ModelVariant): String {
             val raw = variant.name.trim()
             val title = toneTitle.trim()
@@ -2623,11 +2989,13 @@ class GuitarRigController(
             }
             val inDbStr = AudioMeterMath.formatDb(AudioMeterMath.linearToDb(inPeakLinear))
             val outDbStr = AudioMeterMath.formatDb(AudioMeterMath.linearToDb(outPeakLinear))
-            return "why=$reason mode=$mode opt=${if (t.dspOptimized) 1 else 0} adpf=${if (status.adpfActive) 1 else 0} " +
+            return "why=$reason mode=$mode tier=${if (status.directUsbActive) "DIRECT_USB" else "AAUDIO"} " +
+                "opt=${if (t.dspOptimized) 1 else 0} adpf=${if (status.adpfActive) 1 else 0} " +
                 "play=${if (isPlaying) 1 else 0} " +
                 "perfMode=${if (status.outputLowLatency) "LOW_LATENCY" else "NONE"} " +
                 "sharingMode=in:${if (status.inputSharingExclusive) "EXCL" else "SHARED"},out:${if (status.outputSharingExclusive) "EXCL" else "SHARED"} " +
                 "mmap=in:${if (status.inputMMapUsed) 1 else 0},out:${if (status.outputMMapUsed) 1 else 0} " +
+                "directUsb=${if (status.directUsbActive) 1 else 0}(pkts=${status.directUsbPacketsPerUrb},isoErr=${status.directUsbIsoErrors}) " +
                 "inDev=${status.inputDeviceIdActual}(req=$requestedInputDeviceId) sid=${status.inputSessionId} " +
                 "inPreset=${status.inputPresetLabel} inFmt=${status.inputFormatLabel}(hw=${status.inputHardwareFormatLabel}) " +
                 "burstFrames=in:${status.inputBurstFrames},out:${status.outputBurstFrames} " +

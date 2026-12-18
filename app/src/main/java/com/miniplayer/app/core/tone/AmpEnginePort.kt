@@ -20,6 +20,15 @@ interface AmpEnginePort : AutoCloseable {
         inputFlags: Int = 0,
     ): NativeAudioStatus
 
+    fun startDirectUsbAudioStream(
+        usbFd: Int,
+        rawDescriptors: ByteArray,
+        bufferFrames: Int,
+        preferredSampleRate: Int = 48_000,
+    ): NativeAudioStatus = NativeAudioStatus.unavailable("Direct USB unsupported")
+
+    fun getDirectUsbDiagnostics(): String = ""
+
     fun stopAudioStream()
     fun isAudioStreamRunning(): Boolean
     fun isAudioStreamDisconnected(): Boolean
@@ -89,6 +98,20 @@ class NativeAmpEnginePort(
         requestedInputPreset = requestedInputPreset,
         inputFlags = inputFlags,
     )
+
+    override fun startDirectUsbAudioStream(
+        usbFd: Int,
+        rawDescriptors: ByteArray,
+        bufferFrames: Int,
+        preferredSampleRate: Int,
+    ): NativeAudioStatus = bridge.startDirectUsbAudioStream(
+        usbFd = usbFd,
+        rawDescriptors = rawDescriptors,
+        bufferFrames = bufferFrames,
+        preferredSampleRate = preferredSampleRate,
+    )
+
+    override fun getDirectUsbDiagnostics(): String = bridge.getDirectUsbDiagnostics()
 
     override fun stopAudioStream() = bridge.stopAudioStream()
     override fun isAudioStreamRunning(): Boolean = bridge.isAudioStreamRunning()

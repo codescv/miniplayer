@@ -1197,8 +1197,13 @@ fun AudioRouteCalibrationSheet(
                     )
 
                     // Real-Time AAudio Telemetry Readout
-                    val perfModeStr = if (nativeStatus.outputLowLatency) "LOW_LATENCY" else "STANDARD"
+                    val perfModeStr = when {
+                        nativeStatus.directUsbActive -> "DIRECT_USB"
+                        nativeStatus.outputLowLatency -> "LOW_LATENCY"
+                        else -> "STANDARD"
+                    }
                     val sharingStr = when {
+                        nativeStatus.directUsbActive -> "UAC${nativeStatus.directUsbUacVersion}/${nativeStatus.directUsbPacketsPerUrb}ms"
                         nativeStatus.inputSharingExclusive && nativeStatus.outputSharingExclusive -> "EXCL"
                         nativeStatus.inputSharingExclusive -> "EXCL/SH"
                         nativeStatus.outputSharingExclusive -> "SH/EXCL"
@@ -1246,6 +1251,154 @@ fun AudioRouteCalibrationSheet(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                    }
+                }
+            }
+
+            // Experimental Tier-0 Direct Kernel USB Audio Card
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = if (state.directUsbActive) {
+                    ToneAccent.Emerald.copy(alpha = 0.10f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerLow
+                },
+                border = if (state.directUsbActive) {
+                    BorderStroke(1.dp, ToneAccent.Emerald.copy(alpha = 0.45f))
+                } else {
+                    null
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                controller.updateIOSettings { it.copy(experimentalDirectUsb = !it.experimentalDirectUsb) }
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Usb,
+                            contentDescription = null,
+                            tint = if (state.directUsbActive) ToneAccent.Emerald else ToneAccent.Coral,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = s.toneIoDirectUsbTitle,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = s.toneIoDirectUsbSubtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = io.experimentalDirectUsb,
+                            onCheckedChange = { checked ->
+                                controller.updateIOSettings { it.copy(experimentalDirectUsb = checked) }
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = ToneAccent.Emerald,
+                            ),
+                        )
+                    }
+
+                    val usbDev = state.directUsbDevice
+                    if (state.directUsbActive) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = ToneAccent.Emerald.copy(alpha = 0.2f),
+                            ) {
+                                Text(
+                                    text = s.toneIoDirectUsbActiveBadge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ToneAccent.Emerald,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                            if (state.directUsbStatusSummary.isNotBlank()) {
+                                Text(
+                                    text = state.directUsbStatusSummary,
+                                    style = MaterialTheme.typography.labelSmall.tnum(),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (io.inputGainDb <= -6f) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = s.toneIoDirectUsbResetTrimHint,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedButton(
+                                    onClick = { controller.updateIOSettings { it.copy(inputGainDb = 0f) } },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = s.toneIoDirectUsbResetTrimBtn,
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+                        }
+                    } else if (io.experimentalDirectUsb && usbDev != null && !usbDev.hasPermission) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "${usbDev.productName} (${usbDev.vidPidHex})",
+                                style = MaterialTheme.typography.labelSmall.tnum(),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Button(
+                                onClick = { controller.requestDirectUsbPermission(usbDev.deviceId) },
+                                colors = ButtonDefaults.buttonColors(containerColor = ToneAccent.Coral),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = s.toneIoDirectUsbGrantBtn,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
+                    } else if (io.experimentalDirectUsb && state.directUsbStatusSummary.isNotBlank()) {
+                        Text(
+                            text = state.directUsbStatusSummary,
+                            style = MaterialTheme.typography.labelSmall.tnum(),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }

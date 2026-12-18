@@ -34,6 +34,7 @@ object GuitarRigHolder {
             val engine = NativeAmpEnginePort(NativeAmpBridge())
             val routeMonitor = AndroidAudioRouteMonitor(appContext)
             val fgs = AndroidGuitarFgsController(appContext)
+            val directUsb = AndroidDirectUsbAudioHost(appContext)
             val assetLoader: (String) -> ByteArray? = { relPath ->
                 runCatching { appContext.assets.open(relPath).use { it.readBytes() } }.getOrNull()
             }
@@ -46,6 +47,7 @@ object GuitarRigHolder {
                 scope = processScope,
                 assetByteLoader = assetLoader,
                 fgsController = fgs,
+                directUsbPort = directUsb,
             ).also { created ->
                 controller = created
             }

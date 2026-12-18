@@ -16,5 +16,8 @@ sealed class ToneNotice {
     data class ArrangementsImported(val count: Int) : ToneNotice()
     data class PackLoaded(val title: String, val count: Int) : ToneNotice()
     data class UsbHotInputAutoTrimApplied(val trimDb: Int) : ToneNotice()
+    data class DirectUsbActive(val deviceName: String, val bitDepth: Int, val sampleRateHz: Int) : ToneNotice()
+    data class DirectUsbFallback(val reason: String) : ToneNotice()
+    data object DirectUsbPermissionDenied : ToneNotice()
     data class RawError(val message: String) : ToneNotice()
 }

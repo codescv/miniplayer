@@ -636,6 +636,12 @@ interface AppStrings {
     val toneIoCaptureDetailTpl: String
     val toneIoInputPresetHeader: String
     val toneIoInputPresetHint: String
+    val toneIoDirectUsbTitle: String
+    val toneIoDirectUsbSubtitle: String
+    val toneIoDirectUsbActiveBadge: String
+    val toneIoDirectUsbGrantBtn: String
+    val toneIoDirectUsbResetTrimHint: String
+    val toneIoDirectUsbResetTrimBtn: String
     val toneIoInputPadHeader: String
     val toneMeterInputHotAction: String
     val toneMeterQuickPad18: String
@@ -705,6 +711,9 @@ interface AppStrings {
     val toneNoticeMicPermissionDenied: String
     val toneNoticeMicFgsBlocked: String
     val toneNoticeUsbAutoTrimTpl: String
+    val toneNoticeDirectUsbActiveTpl: String
+    val toneNoticeDirectUsbFallbackTpl: String
+    val toneNoticeDirectUsbPermDenied: String
     val toneNoticeFileTooLarge: String
     val toneNoticeUnsupportedFile: String
     val toneNoticeUnsupportedSchema: String
@@ -1432,6 +1441,12 @@ interface AppStrings {
             override val toneIoCaptureDetailTpl = "采集 {0} · 格式 {1} · {2}"
             override val toneIoInputPresetHeader = "安卓输入采集模式 (USB 增益绕过)"
             override val toneIoInputPresetHint = "部分安卓 USB 声卡在 Unprocessed 模式下会被系统叠加高倍麦克风增益与 -0.5 dB 硬限幅；自动模式现优先使用 Generic 干净通道。"
+            override val toneIoDirectUsbTitle = "USB 直驱引擎 (实验性 Tier 0)"
+            override val toneIoDirectUsbSubtitle = "绕过系统 AudioFlinger 与 USB HAL 直读 UAC1 声卡（目标 ~6–12 ms + 原生 24-bit）。不支持或播放伴奏时自动回退 AAudio。"
+            override val toneIoDirectUsbActiveBadge = "Tier 0 直驱已接管"
+            override val toneIoDirectUsbGrantBtn = "授权 USB 直驱权限"
+            override val toneIoDirectUsbResetTrimHint = "直驱已绕过系统高倍增益，如声音偏小建议将输入衰减归零"
+            override val toneIoDirectUsbResetTrimBtn = "归零 0 dB"
             override val toneIoInputPadHeader = "快捷输入衰减 (dB)"
             override val toneMeterInputHotAction = "输入过热 · 调衰减"
             override val toneMeterQuickPad18 = "一键 -18 dB"
@@ -1501,6 +1516,9 @@ interface AppStrings {
             override val toneNoticeMicPermissionDenied = "未授予麦克风权限，实时吉他监听与调音器不可用（内置 DI 试听仍可正常使用）"
             override val toneNoticeMicFgsBlocked = "系统阻止启动后台音频监听服务，请回到前台后重新开启监听"
             override val toneNoticeUsbAutoTrimTpl = "检测到安卓 USB 输入电平偏高，已自动衰减至 {0} dB（可在 I/O 中微调）"
+            override val toneNoticeDirectUsbActiveTpl = "USB 直驱已开启：{0}（{1}-bit / {2} kHz）"
+            override val toneNoticeDirectUsbFallbackTpl = "USB 直驱未生效，已自动回退 AAudio：{0}"
+            override val toneNoticeDirectUsbPermDenied = "未授予 USB 声卡直驱权限，继续使用 AAudio"
             override val toneNoticeFileTooLarge = "文件为空或超过 64 MB 大小上限"
             override val toneNoticeUnsupportedFile = "不支持的音色文件格式，请选择 .nam 或 .wav 文件"
             override val toneNoticeUnsupportedSchema = "无法识别的音色分享文件格式（需 .playtone 或 .playarr）"
@@ -2123,6 +2141,12 @@ interface AppStrings {
             override val toneIoCaptureDetailTpl = "Preset {0} · Format {1} · {2}"
             override val toneIoInputPresetHeader = "Android Input Capture Preset"
             override val toneIoInputPresetHint = "Some Android USB HALs apply MEMS mic boost + -0.5 dB limiting under Unprocessed; Auto now prefers clean Generic capture on USB interfaces."
+            override val toneIoDirectUsbTitle = "Direct USB Audio (Experimental Tier 0)"
+            override val toneIoDirectUsbSubtitle = "Bypasses Android AudioFlinger & OEM USB HAL via UAC1 isochronous I/O (~6–12 ms + native 24-bit). Auto-falls back to AAudio if unsupported or when backing track plays."
+            override val toneIoDirectUsbActiveBadge = "Tier 0 Direct USB Active"
+            override val toneIoDirectUsbGrantBtn = "Grant USB Permission"
+            override val toneIoDirectUsbResetTrimHint = "Direct USB bypasses OEM HAL boost — reset Input Trim to 0 dB if signal feels quiet"
+            override val toneIoDirectUsbResetTrimBtn = "Reset 0 dB"
             override val toneIoInputPadHeader = "Quick Input Pad (dB)"
             override val toneMeterInputHotAction = "IN Hot · Adjust Pad"
             override val toneMeterQuickPad18 = "Pad -18 dB"
@@ -2192,6 +2216,9 @@ interface AppStrings {
             override val toneNoticeMicPermissionDenied = "Microphone permission denied. Live monitor and tuner are unavailable (offline DI audition still works)."
             override val toneNoticeMicFgsBlocked = "System blocked live audio foreground service. Return to the app and toggle Monitor again."
             override val toneNoticeUsbAutoTrimTpl = "Hot Android USB input detected — auto-trimmed to {0} dB (adjustable in I/O)"
+            override val toneNoticeDirectUsbActiveTpl = "Direct USB active: {0} ({1}-bit / {2} kHz)"
+            override val toneNoticeDirectUsbFallbackTpl = "Direct USB unavailable, fell back to AAudio: {0}"
+            override val toneNoticeDirectUsbPermDenied = "USB permission denied — staying on AAudio"
             override val toneNoticeFileTooLarge = "File is empty or exceeds the 64 MB limit"
             override val toneNoticeUnsupportedFile = "Unsupported tone file. Choose a .nam or .wav file."
             override val toneNoticeUnsupportedSchema = "Unrecognized interchange file schema (expected .playtone or .playarr)."
@@ -2814,6 +2841,12 @@ interface AppStrings {
             override val toneIoCaptureDetailTpl = "モード {0} · 形式 {1} · {2}"
             override val toneIoInputPresetHeader = "Android 入力キャプチャモード"
             override val toneIoInputPresetHint = "一部の Android USB HAL は Unprocessed で高ゲインと -0.5 dB リミッターを適用します。自動モードは USB 接続時に Generic を優先します。"
+            override val toneIoDirectUsbTitle = "USB ダイレクト駆動 (実験的 Tier 0)"
+            override val toneIoDirectUsbSubtitle = "Android AudioFlinger と USB HAL をバイパスして UAC1 機器を直接駆動（約 6–12 ms・24-bit）。非対応時や伴奏再生時は自動で AAudio へフォールバック。"
+            override val toneIoDirectUsbActiveBadge = "Tier 0 ダイレクト稼働中"
+            override val toneIoDirectUsbGrantBtn = "USB 権限を許可"
+            override val toneIoDirectUsbResetTrimHint = "ダイレクト接続は端末の過剰ゲインを回避します。音量が小さい場合は入力トリムを 0 dB に戻してください"
+            override val toneIoDirectUsbResetTrimBtn = "0 dB に戻す"
             override val toneIoInputPadHeader = "クイック入力パッド (dB)"
             override val toneMeterInputHotAction = "入力過大 · パッド調整"
             override val toneMeterQuickPad18 = "ワンタップ -18 dB"
@@ -2883,6 +2916,9 @@ interface AppStrings {
             override val toneNoticeMicPermissionDenied = "マイク権限が拒否されました。ライブモニターとチューナーは使用できません（内蔵 DI 試聴は利用可能）"
             override val toneNoticeMicFgsBlocked = "バックグラウンド音声サービスの起動が制限されました。アプリ画面から再度オンにしてください"
             override val toneNoticeUsbAutoTrimTpl = "Android USB 入力過大を検出したため自動で {0} dB に減衰しました（I/O で調整可）"
+            override val toneNoticeDirectUsbActiveTpl = "USB ダイレクト開始：{0}（{1}-bit / {2} kHz）"
+            override val toneNoticeDirectUsbFallbackTpl = "USB ダイレクト不可のため AAudio へ切替：{0}"
+            override val toneNoticeDirectUsbPermDenied = "USB 権限が拒否されたため AAudio を継続します"
             override val toneNoticeFileTooLarge = "ファイルが空または 64 MB の上限を超えています"
             override val toneNoticeUnsupportedFile = "未対応の音色ファイルです。.nam または .wav を選択してください"
             override val toneNoticeUnsupportedSchema = "未対応の共有ファイル形式です（.playtone または .playarr が必要）"

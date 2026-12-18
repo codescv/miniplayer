@@ -31,6 +31,7 @@
 #include "../NamModelEngine.h"
 #include "../PcmInputConvert.h"
 #include "../StereoSpscRingBuffer.h"
+#include "../UsbAudioDescriptors.h"
 
 namespace fs = std::filesystem;
 using namespace miniplayer::amp;
@@ -1183,6 +1184,149 @@ void testFullDuplexPullDrainMismatchDriftAndUnderrun() {
   CHECK(errCode == -899);
 }
 
+void testUsbAudioDescriptorsRodeAi1Uac1Uac2AndEdgeCases() {
+  auto pushU16 = [](std::vector<uint8_t>& v, uint16_t x) {
+    v.push_back(static_cast<uint8_t>(x & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+  };
+  auto pushU24 = [](std::vector<uint8_t>& v, int32_t x) {
+    v.push_back(static_cast<uint8_t>(x & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 16) & 0xFF));
+  };
+
+  // 1. Realistic RODE AI-1 (19f7:000a) UAC1 full-duplex descriptor:
+  //    if0=AC, if1=AS IN (alt1 16-bit, alt2 24-bit 3B ep=0x82),
+  //    if2=AS OUT (alt1 16-bit, alt2 24-bit 3B ep=0x01 + feedback ep=0x81), if3=HID.
+  std::vector<uint8_t> raw;
+  // Device descriptor (18B)
+  raw.insert(raw.end(), {18, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 64});
+  pushU16(raw, 0x19f7);
+  pushU16(raw, 0x000a);
+  raw.insert(raw.end(), {0x00, 0x01, 1, 2, 3, 1});
+  // Config descriptor (9B)
+  raw.insert(raw.end(), {9, 0x02, 0x00, 0x01, 4, 1, 0, 0x80, 250});
+  // Interface 0: AudioControl (UAC1 proto=0x00)
+  raw.insert(raw.end(), {9, 0x04, 0, 0, 0, 0x01, 0x01, 0x00, 0});
+  // Interface 1 alt 0: AudioStreaming IN idle
+  raw.insert(raw.end(), {9, 0x04, 1, 0, 0, 0x01, 0x02, 0x00, 0});
+  // Interface 1 alt 1: 1ch 16-bit PCM @ 48kHz
+  raw.insert(raw.end(), {9, 0x04, 1, 1, 1, 0x01, 0x02, 0x00, 0});
+  raw.insert(raw.end(), {7, 0x24, 0x01, 2, 1, 0x01, 0x00});
+  raw.insert(raw.end(), {11, 0x24, 0x02, 0x01, 1, 2, 16, 1});
+  pushU24(raw, 48000);
+  raw.insert(raw.end(), {9, 0x05, 0x82, 0x05, 0x64, 0x00, 1, 0, 0});
+  raw.insert(raw.end(), {7, 0x25, 0x01, 0x01, 0, 0, 0});
+  // Interface 1 alt 2: 1ch 24-bit packed (3B) PCM @ 44.1/48/88.2/96kHz
+  raw.insert(raw.end(), {9, 0x04, 1, 2, 1, 0x01, 0x02, 0x00, 0});
+  raw.insert(raw.end(), {7, 0x24, 0x01, 2, 1, 0x01, 0x00});
+  raw.insert(raw.end(), {20, 0x24, 0x02, 0x01, 1, 3, 24, 4});
+  pushU24(raw, 44100);
+  pushU24(raw, 48000);
+  pushU24(raw, 88200);
+  pushU24(raw, 96000);
+  raw.insert(raw.end(), {9, 0x05, 0x82, 0x05, 0x26, 0x01, 1, 0, 0});  // maxPkt=294
+  raw.insert(raw.end(), {7, 0x25, 0x01, 0x01, 0, 0, 0});
+  // Interface 2 alt 0: AudioStreaming OUT idle
+  raw.insert(raw.end(), {9, 0x04, 2, 0, 0, 0x01, 0x02, 0x00, 0});
+  // Interface 2 alt 1: 2ch 16-bit PCM @ 48kHz
+  raw.insert(raw.end(), {9, 0x04, 2, 1, 1, 0x01, 0x02, 0x00, 0});
+  raw.insert(raw.end(), {7, 0x24, 0x01, 1, 1, 0x01, 0x00});
+  raw.insert(raw.end(), {11, 0x24, 0x02, 0x01, 2, 2, 16, 1});
+  pushU24(raw, 48000);
+  raw.insert(raw.end(), {9, 0x05, 0x01, 0x05, 0xC8, 0x00, 1, 0, 0});
+  raw.insert(raw.end(), {7, 0x25, 0x01, 0x01, 0, 0, 0});
+  // Interface 2 alt 2: 2ch 24-bit packed (3B) PCM @ 44.1/48/88.2/96kHz + feedback ep=0x81
+  raw.insert(raw.end(), {9, 0x04, 2, 2, 2, 0x01, 0x02, 0x00, 0});
+  raw.insert(raw.end(), {7, 0x24, 0x01, 1, 1, 0x01, 0x00});
+  raw.insert(raw.end(), {20, 0x24, 0x02, 0x01, 2, 3, 24, 4});
+  pushU24(raw, 44100);
+  pushU24(raw, 48000);
+  pushU24(raw, 88200);
+  pushU24(raw, 96000);
+  raw.insert(raw.end(), {9, 0x05, 0x01, 0x05, 0x4C, 0x02, 1, 0, 0x81});  // data ep=0x01 maxPkt=588
+  raw.insert(raw.end(), {7, 0x25, 0x01, 0x01, 0, 0, 0});
+  // USB 1.1 / UAC 1.0 (§4.6.2.1) explicit feedback endpoint uses bmAttributes=0x01 (usageType=0)
+  // and must NOT overwrite the OUT data endpoint or its supportsSamFreqControl flag.
+  raw.insert(raw.end(), {9, 0x05, 0x81, 0x01, 0x03, 0x00, 1, 5, 0});
+  raw.insert(raw.end(), {7, 0x25, 0x01, 0x00, 0, 0, 0});
+  // Interface 2 alt 3: 24-in-32 LSB-justified S24_LE (subframeSize=4, bitResolution=24) must be
+  // skipped rather than mis-encoded as 32-bit MSB-justified PcmI32.
+  raw.insert(raw.end(), {9, 0x04, 2, 3, 1, 0x01, 0x02, 0x00, 0});
+  raw.insert(raw.end(), {7, 0x24, 0x01, 1, 1, 0x01, 0x00});
+  raw.insert(raw.end(), {11, 0x24, 0x02, 0x01, 2, 4, 24, 1});
+  pushU24(raw, 48000);
+  raw.insert(raw.end(), {9, 0x05, 0x01, 0x05, 0x80, 0x01, 1, 0, 0});
+  // Interface 3: HID
+  raw.insert(raw.end(), {9, 0x04, 3, 0, 1, 0x03, 0x00, 0x00, 0});
+
+  const ParsedUsbAudioDevice parsed = parseUsbAudioDescriptors(raw.data(), raw.size());
+  CHECK(parsed.vendorId == 0x19f7);
+  CHECK(parsed.productId == 0x000a);
+  CHECK(parsed.uacVersion == 1);
+  CHECK(parsed.audioControlInterface == 0);
+  CHECK(parsed.altSettings.size() == 5);
+
+  const DirectUsbFullDuplexPlan plan = selectDirectUsbUac1Plan(parsed, 48000);
+  CHECK(plan.valid);
+  CHECK(plan.sampleRate == 48000);
+  CHECK(plan.inputAlt.interfaceNumber == 1);
+  CHECK(plan.inputAlt.alternateSetting == 2);
+  CHECK(plan.inputAlt.channels == 1);
+  CHECK(plan.inputAlt.subframeSize == 3);
+  CHECK(plan.inputAlt.bitResolution == 24);
+  CHECK(plan.inputAlt.pcmFormat() == InputSampleFormat::PcmI24Packed);
+  CHECK(plan.inputAlt.dataEpAddress == 0x82);
+  CHECK(plan.inputAlt.supportsSamFreqControl);
+  CHECK(plan.outputAlt.interfaceNumber == 2);
+  CHECK(plan.outputAlt.alternateSetting == 2);
+  CHECK(!plan.outputAlt.isInput);
+  CHECK(plan.outputAlt.channels == 2);
+  CHECK(plan.outputAlt.subframeSize == 3);
+  CHECK(plan.outputAlt.dataEpAddress == 0x01);
+  CHECK(plan.outputAlt.feedbackEpAddress == 0x81);
+  CHECK(plan.outputAlt.supportsSamFreqControl);
+  CHECK(plan.diagnosticSummary.find("vid=19f7 pid=000a uac=1") != std::string::npos);
+
+  // 2. UAC2 interface is recognized cleanly and falls back with descriptive message.
+  std::vector<uint8_t> uac2;
+  uac2.insert(uac2.end(), {18, 0x01, 0x00, 0x02, 0xEF, 0x02, 0x01, 64});
+  pushU16(uac2, 0x1235);
+  pushU16(uac2, 0x8211);
+  uac2.insert(uac2.end(), {0x00, 0x01, 1, 2, 3, 1});
+  uac2.insert(uac2.end(), {9, 0x02, 0x40, 0x00, 3, 1, 0, 0x80, 250});
+  uac2.insert(uac2.end(), {9, 0x04, 0, 0, 0, 0x01, 0x01, 0x20, 0});
+  uac2.insert(uac2.end(), {9, 0x04, 1, 1, 1, 0x01, 0x02, 0x20, 0});
+  uac2.insert(uac2.end(), {16, 0x24, 0x01, 1, 0, 0x01, 0x01, 0, 0, 0, 2, 0, 0, 0, 0, 0});
+  uac2.insert(uac2.end(), {6, 0x24, 0x02, 0x01, 4, 24});
+  uac2.insert(uac2.end(), {7, 0x05, 0x01, 0x05, 0x00, 0x01, 1});
+  const ParsedUsbAudioDevice parsed2 = parseUsbAudioDescriptors(uac2.data(), uac2.size());
+  const DirectUsbFullDuplexPlan plan2 = selectDirectUsbUac1Plan(parsed2, 48000);
+  CHECK(!plan2.valid);
+  CHECK(plan2.uacVersion == 2);
+  CHECK(plan2.errorMessage.find("UAC2") != std::string::npos);
+
+  // 3. Truncated / zero-length garbage never crashes.
+  const uint8_t garbage[] = {0x00, 0x04, 0xFF, 0x01};
+  const ParsedUsbAudioDevice parsedBad = parseUsbAudioDescriptors(garbage, sizeof(garbage));
+  CHECK(parsedBad.altSettings.empty());
+  CHECK(!selectDirectUsbUac1Plan(parsedBad, 48000).valid);
+
+  // 4. Buffer-to-URB cadence and ISO packet frame distribution math.
+  CHECK(computeDirectUsbPacketsPerUrb(32) == 1);
+  CHECK(computeDirectUsbPacketsPerUrb(64) == 2);
+  CHECK(computeDirectUsbPacketsPerUrb(128) == 3);
+  CHECK(computeDirectUsbPacketsPerUrb(256) == 4);
+
+  int32_t pkts[4] = {};
+  CHECK(distributeIsoPacketFrames(96, 2, 48, pkts) == 96);
+  CHECK(pkts[0] == 48 && pkts[1] == 48);
+  CHECK(distributeIsoPacketFrames(89, 2, 45, pkts) == 89);
+  CHECK(pkts[0] == 45 && pkts[1] == 44);
+  CHECK(distributeIsoPacketFrames(200, 2, 48, pkts) == 96);
+  CHECK(pkts[0] == 48 && pkts[1] == 48);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1215,6 +1359,8 @@ int main(int argc, char** argv) {
   runTest("Raw input peak tracks pre-trim signal", testRawInputPeakTracksPreTrimSignal);
   runTest("FullDuplexPullPolicy drain/mismatch/drift/underrun",
           testFullDuplexPullDrainMismatchDriftAndUnderrun);
+  runTest("USB Audio descriptor parser (RODE AI-1 UAC1, UAC2, malformed, URB framing)",
+          testUsbAudioDescriptorsRodeAi1Uac1Uac2AndEdgeCases);
 
   std::printf("\n%d tests, %d passed, %d failed | %d checks, %d failed\n", gTests,
               gTests - gTestFailures, gTestFailures, gChecks, gFailures);

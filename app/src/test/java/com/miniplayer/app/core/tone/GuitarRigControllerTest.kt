@@ -34,6 +34,7 @@ class GuitarRigControllerTest {
     private lateinit var fakeFgs: FakeGuitarFgsPort
     private lateinit var fakePlayback: FakeGuitarPlaybackPort
     private lateinit var fakeEffectGuard: FakeInputEffectGuard
+    private lateinit var fakeDirectUsb: FakeDirectUsbAudioPort
     private lateinit var controller: GuitarRigController
 
     @Before
@@ -47,6 +48,7 @@ class GuitarRigControllerTest {
         fakeFgs = FakeGuitarFgsPort()
         fakePlayback = FakeGuitarPlaybackPort()
         fakeEffectGuard = FakeInputEffectGuard()
+        fakeDirectUsb = FakeDirectUsbAudioPort()
         controller = GuitarRigController(
             context = null,
             store = store,
@@ -61,6 +63,7 @@ class GuitarRigControllerTest {
             routeDebounceMs = 0L,
             meterPollIntervalMs = 60_000L, // unit tests invoke pollMetersOnce directly
             inputEffectGuard = fakeEffectGuard,
+            directUsbPort = fakeDirectUsb,
         )
     }
 
@@ -604,6 +607,155 @@ class GuitarRigControllerTest {
         )
     }
 
+    @Test
+    fun experimentalDirectUsb_engagesTier0_ignoresSyntheticAlsaDetach_andYieldsForBackingTrack() {
+        fakeFgs.permissionGranted = true
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "USB-Audio - RODE AI-1",
+            outputName = "USB-Audio - RODE AI-1",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            inputDeviceId = 1595,
+            outputDeviceId = 1584,
+            inputChannelCount = 1,
+        )
+        fakeDirectUsb.deviceInfo = DirectUsbDeviceInfo(
+            deviceId = 1001,
+            deviceName = "/dev/bus/usb/001/002",
+            productName = "RODE AI-1",
+            vendorId = 0x19f7,
+            productId = 0x000a,
+            hasPermission = true,
+            audioInterfaceCount = 3,
+        )
+        val playback = FakeGuitarPlaybackPort()
+        controller.bindPlaybackPort(playback)
+        controller.updateIOSettings { it.copy(experimentalDirectUsb = true) }
+        controller.setLiveMonitor(true)
+
+        assertTrue("Direct USB Tier 0 should be active", controller.uiState.value.directUsbActive)
+        assertEquals(1, fakeEngine.startDirectUsbCount)
+        assertEquals(0, fakeEngine.startStreamCount)
+        assertTrue(controller.uiState.value.routeSummary.inputName.startsWith("USB Direct - "))
+        assertEquals(0, fakeDirectUsb.closeCount)
+
+        // Synthetic ALSA AudioDeviceCallback removal caused by claimInterface(force=true) MUST be ignored.
+        fakeRoute.currentSummary = AudioRouteSummary.DISCONNECTED
+        controller.onSystemAudioRouteChanged(forceDisconnected = false)
+        assertTrue("Direct USB must ignore synthetic ALSA removal", controller.uiState.value.directUsbActive)
+        assertTrue(controller.uiState.value.liveMonitorEnabled)
+        assertEquals(0, fakeDirectUsb.closeCount)
+
+        // Diagnostics line reports active Tier 0 Direct USB.
+        val diag = controller.diagnosticsLines().joinToString("\n")
+        assertTrue(diag.contains("DirectUsb: enabled=true active=true uac=1 pkts=2"))
+
+        // Starting Practice Mode backing track yields Direct USB -> closes USB handle -> falls back to AAudio SHARED.
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "USB-Audio - RODE AI-1",
+            outputName = "USB-Audio - RODE AI-1",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            inputDeviceId = 1595,
+            outputDeviceId = 1584,
+            inputChannelCount = 1,
+        )
+        playback.playbackSnapshot.value = PlaybackSnapshot(isPlaying = true)
+        assertFalse("Direct USB must yield when backing track starts", controller.uiState.value.directUsbActive)
+        assertEquals(1, fakeDirectUsb.closeCount)
+        assertEquals(1, fakeEngine.startStreamCount)
+    }
+
+    @Test
+    fun experimentalDirectUsb_permissionPromptAndNativeFailureFallbackToAAudio() {
+        fakeFgs.permissionGranted = true
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "USB-Audio - RODE AI-1",
+            outputName = "USB-Audio - RODE AI-1",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            inputDeviceId = 1595,
+            outputDeviceId = 1584,
+            inputChannelCount = 1,
+        )
+        fakeDirectUsb.deviceInfo = DirectUsbDeviceInfo(
+            deviceId = 2002,
+            deviceName = "/dev/bus/usb/001/003",
+            productName = "RODE AI-1",
+            vendorId = 0x19f7,
+            productId = 0x000a,
+            hasPermission = false,
+            audioInterfaceCount = 3,
+        )
+        controller.updateIOSettings { it.copy(experimentalDirectUsb = true) }
+        // Enabling while live monitor is off triggers permission request; deny first.
+        assertEquals(1, fakeDirectUsb.permissionRequestCount)
+        fakeDirectUsb.deliverPermissionResult(false)
+
+        // Turning on Live Monitor without permission runs on Tier-1 AAudio and re-requests permission once.
+        controller.setLiveMonitor(true)
+        assertFalse(controller.uiState.value.directUsbActive)
+        assertEquals(1, fakeEngine.startStreamCount)
+
+        // Now user grants permission, but native ISO start fails (e.g. UAC2 / EACCES) -> closes handle & falls back cleanly.
+        fakeEngine.directUsbFailReason = "UAC2 device detected"
+        fakeDirectUsb.deviceInfo = fakeDirectUsb.deviceInfo!!.copy(hasPermission = true)
+        controller.requestDirectUsbPermission(2002)
+        fakeDirectUsb.deliverPermissionResult(true)
+
+        assertFalse(controller.uiState.value.directUsbActive)
+        assertEquals(1, fakeEngine.startDirectUsbCount)
+        assertEquals(1, fakeDirectUsb.closeCount)
+        assertEquals(2, fakeEngine.startStreamCount)
+        assertTrue(controller.uiState.value.directUsbStatusSummary.contains("UAC2"))
+    }
+
+    @Test
+    fun experimentalDirectUsb_physicalDetachDisengagesLiveMonitorSafely() {
+        fakeFgs.permissionGranted = true
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "USB-Audio - RODE AI-1",
+            outputName = "USB-Audio - RODE AI-1",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            inputDeviceId = 1595,
+            outputDeviceId = 1584,
+            inputChannelCount = 1,
+        )
+        fakeDirectUsb.deviceInfo = DirectUsbDeviceInfo(
+            deviceId = 3003,
+            deviceName = "/dev/bus/usb/001/004",
+            productName = "RODE AI-1",
+            vendorId = 0x19f7,
+            productId = 0x000a,
+            hasPermission = true,
+            audioInterfaceCount = 3,
+        )
+        controller.updateIOSettings { it.copy(experimentalDirectUsb = true) }
+        controller.setLiveMonitor(true)
+        assertTrue(controller.uiState.value.directUsbActive)
+
+        // Unplugging an unrelated USB device on the same hub must NOT disrupt active Direct USB.
+        fakeDirectUsb.fireDetached(9999)
+        assertTrue(controller.uiState.value.directUsbActive)
+        assertTrue(controller.uiState.value.liveMonitorEnabled)
+        assertEquals(0, fakeDirectUsb.closeCount)
+
+        // Simulate physical USB cable unplug of the active audio interface.
+        fakeRoute.currentSummary = AudioRouteSummary.DISCONNECTED
+        fakeDirectUsb.deviceInfo = null
+        fakeDirectUsb.fireDetached(3003)
+
+        assertFalse(controller.uiState.value.directUsbActive)
+        assertFalse(controller.uiState.value.liveMonitorEnabled)
+        assertTrue(controller.uiState.value.feedbackSafetyBlocked)
+        assertEquals(1, fakeDirectUsb.closeCount)
+    }
+
     // MARK: - Fakes
 
     private class FakeAmpEnginePort : AmpEnginePort {
@@ -614,6 +766,9 @@ class GuitarRigControllerTest {
         var lastRequestedInputPreset = -1
         var lastInputFlags = -1
         var startStreamCount = 0
+        var startDirectUsbCount = 0
+        var directUsbActive = false
+        var directUsbFailReason: String? = null
         var outputSharingExclusiveToReturn = false
         var streamSampleRate = 48_000
         var ampLoadCount = 0
@@ -639,6 +794,7 @@ class GuitarRigControllerTest {
             inputFlags: Int,
         ): NativeAudioStatus {
             running = true
+            directUsbActive = false
             disconnected = false
             lastLiveInput = liveInput
             lastRequestedInputPreset = requestedInputPreset
@@ -647,8 +803,32 @@ class GuitarRigControllerTest {
             return getAudioStatus()
         }
 
+        override fun startDirectUsbAudioStream(
+            usbFd: Int,
+            rawDescriptors: ByteArray,
+            bufferFrames: Int,
+            preferredSampleRate: Int,
+        ): NativeAudioStatus {
+            startDirectUsbCount++
+            val fail = directUsbFailReason
+            if (fail != null) {
+                running = false
+                directUsbActive = false
+                return NativeAudioStatus.unavailable(fail)
+            }
+            running = true
+            directUsbActive = true
+            disconnected = false
+            lastLiveInput = true
+            return getAudioStatus()
+        }
+
+        override fun getDirectUsbDiagnostics(): String =
+            if (directUsbActive) "vid=19f7 pid=000a uac=1 rateRc=(in:0,out:0)" else (directUsbFailReason ?: "")
+
         override fun stopAudioStream() {
             running = false
+            directUsbActive = false
         }
 
         override fun isAudioStreamRunning(): Boolean = running
@@ -679,7 +859,11 @@ class GuitarRigControllerTest {
             inputFormatActual = 3,
             inputHardwareFormat = 3,
             adpfActive = true,
-            inputSessionId = if (lastLiveInput) 42 else 0,
+            inputSessionId = if (lastLiveInput && !directUsbActive) 42 else 0,
+            directUsbActive = directUsbActive,
+            directUsbUacVersion = if (directUsbActive) 1 else 0,
+            directUsbPacketsPerUrb = if (directUsbActive) 2 else 0,
+            directUsbIsoErrors = 0,
         )
 
         override fun updateParametersPacked(bools: BooleanArray, ints: IntArray, floats: FloatArray) {
@@ -805,6 +989,55 @@ class GuitarRigControllerTest {
 
         override fun registerSectionsProvider(provider: ((trackId: String) -> List<SongToneSection>)?) {
             sectionsProvider = provider
+        }
+    }
+
+    private class FakeDirectUsbAudioPort : DirectUsbAudioPort {
+        var deviceInfo: DirectUsbDeviceInfo? = null
+        var permissionRequestCount = 0
+        var closeCount = 0
+        private var pendingPermissionCb: ((Boolean) -> Unit)? = null
+        private var detachCb: ((Int) -> Unit)? = null
+
+        override fun findAudioDevice(preferredNameHint: String?): DirectUsbDeviceInfo? = deviceInfo
+
+        override fun openForDirectAudio(preferredNameHint: String?): DirectUsbOpenResult {
+            val info = deviceInfo ?: return DirectUsbOpenResult.Unavailable("No USB device")
+            if (!info.hasPermission) return DirectUsbOpenResult.PermissionRequired(info)
+            return DirectUsbOpenResult.Opened(
+                object : DirectUsbConnectionHandle {
+                    override val fd: Int = 99
+                    override val rawDescriptors: ByteArray = ByteArray(32)
+                    override val device: DirectUsbDeviceInfo = info
+                    override val claimedInterfacesSummary: String = "if0(sc=1):ok,if1(sc=2):ok,if2(sc=2):ok"
+                    override fun close() {
+                        closeCount++
+                    }
+                },
+            )
+        }
+
+        override fun requestPermission(deviceId: Int, onResult: (granted: Boolean) -> Unit) {
+            permissionRequestCount++
+            pendingPermissionCb = onResult
+        }
+
+        fun deliverPermissionResult(granted: Boolean) {
+            val cb = pendingPermissionCb
+            pendingPermissionCb = null
+            cb?.invoke(granted)
+        }
+
+        override fun startDetachMonitoring(onDetached: (deviceId: Int) -> Unit) {
+            detachCb = onDetached
+        }
+
+        override fun stopDetachMonitoring() {
+            detachCb = null
+        }
+
+        fun fireDetached(deviceId: Int) {
+            detachCb?.invoke(deviceId)
         }
     }
 }

@@ -553,6 +553,7 @@ data class ToneIOSettings(
     val allowSpeakerOverride: Boolean = false,
     val inputPreset: AndroidInputPreset = AndroidInputPreset.AUTO,
     val ioMigrationVersion: Int = 0,
+    val experimentalDirectUsb: Boolean = false,
 ) {
     companion object {
         const val CURRENT_IO_MIGRATION_VERSION = 2

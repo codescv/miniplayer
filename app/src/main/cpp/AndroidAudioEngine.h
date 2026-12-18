@@ -52,6 +52,10 @@ struct AndroidAudioStatus {
   bool mmapQuerySupported = false;
   int32_t inputExclusiveResult = 0;
   int32_t outputExclusiveResult = 0;
+  bool directUsbActive = false;
+  int32_t directUsbUacVersion = 0;
+  int32_t directUsbPacketsPerUrb = 0;
+  int32_t directUsbIsoErrors = 0;
 };
 
 /// Direct NDK AAudio host for `AmpSignalChain`:

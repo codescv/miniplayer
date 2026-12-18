@@ -19,6 +19,7 @@
 
 #include "AmpSignalChain.h"
 #include "AndroidAudioEngine.h"
+#include "DirectUsbAudioEngine.h"
 #include "NamModelEngine.h"
 
 #define AMP_JNI_TAG "MiniPlayerAmpJni"
@@ -30,6 +31,7 @@ using miniplayer::amp::AmpRenderTelemetrySnapshot;
 using miniplayer::amp::AmpSignalChain;
 using miniplayer::amp::AndroidAudioEngine;
 using miniplayer::amp::AndroidAudioStatus;
+using miniplayer::amp::DirectUsbAudioEngine;
 using miniplayer::amp::AuditionSource;
 using miniplayer::amp::DriveMode;
 using miniplayer::amp::InputChannelMode;
@@ -107,9 +109,12 @@ enum FloatIdx : int {
 // MARK: - Native handle registry (guards destroy() against concurrent calls)
 
 struct AmpHandle {
-  AmpHandle(double sr, int maxBlock) : chain(sr, maxBlock), engine(&chain) {}
+  AmpHandle(double sr, int maxBlock)
+      : chain(sr, maxBlock), engine(&chain), usbEngine(&chain) {}
   AmpSignalChain chain;
   AndroidAudioEngine engine;
+  DirectUsbAudioEngine usbEngine;
+  std::atomic<bool> usingDirectUsb{false};
   std::atomic<int> activeCalls{0};
 };
 
@@ -259,7 +264,7 @@ constexpr const char* kNamResultCtor =
     "(Lcom/miniplayer/app/core/tone/NativeNamModelInfo;Ljava/lang/String;)V";
 constexpr const char* kMetersCtor = "(FFZFFZFZFF)V";
 constexpr const char* kTunerCtor = "(ZFIFF)V";
-constexpr const char* kStatusCtor = "(ZZIIIIIIZZZZIIIIIDILjava/lang/String;IIIZIZZDDIIZII)V";
+constexpr const char* kStatusCtor = "(ZZIIIIIIZZZZIIIIIDILjava/lang/String;IIIZIZZDDIIZIIZIII)V";
 constexpr const char* kTelemetryCtor = "(JIIIJJJJJJJJJIIIIIIDZZZZZIZJJJJJJ)V";
 
 struct ClassCtor {
@@ -368,7 +373,11 @@ jobject makeStatus(JNIEnv* env, const AndroidAudioStatus& s) {
       static_cast<jint>(s.outputHardwareFormat),
       static_cast<jboolean>(s.mmapQuerySupported),
       static_cast<jint>(s.inputExclusiveResult),
-      static_cast<jint>(s.outputExclusiveResult));
+      static_cast<jint>(s.outputExclusiveResult),
+      static_cast<jboolean>(s.directUsbActive),
+      static_cast<jint>(s.directUsbUacVersion),
+      static_cast<jint>(s.directUsbPacketsPerUrb),
+      static_cast<jint>(s.directUsbIsoErrors));
   env->DeleteLocalRef(msg);
   return o;
 }
@@ -481,6 +490,21 @@ AMP_JNI(jboolean, nativeRunStandaloneConvolver)(JNIEnv* env, jclass /*cls*/,
   return JNI_TRUE;
 }
 
+AMP_JNI(jstring, nativeProbeUsbAudioDescriptors)(JNIEnv* env, jclass /*cls*/,
+                                                 jbyteArray rawDescriptors,
+                                                 jint preferredSampleRate) {
+  const std::vector<uint8_t> bytes = byteArray(env, rawDescriptors);
+  const std::string summary = DirectUsbAudioEngine::probeDescriptors(
+      bytes.data(), bytes.size(), static_cast<int32_t>(preferredSampleRate));
+  return toJString(env, summary);
+}
+
+AMP_JNI(jint, nativeReconnectUsbKernelDriver)(JNIEnv* /*env*/, jclass /*cls*/,
+                                              jint usbFd, jint interfaceNumber) {
+  return static_cast<jint>(DirectUsbAudioEngine::reconnectKernelDriver(
+      static_cast<int32_t>(usbFd), static_cast<int32_t>(interfaceNumber)));
+}
+
 // MARK: - Lifecycle & AAudio stream control
 
 AMP_JNI(jlong, nativeCreate)(JNIEnv* /*env*/, jobject /*thiz*/, jdouble sampleRate,
@@ -506,6 +530,7 @@ AMP_JNI(void, nativeDestroy)(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
   while (h->activeCalls.load(std::memory_order_acquire) > 0) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
+  h->usbEngine.stop();
   h->engine.stop();
   delete h;
 }
@@ -514,13 +539,19 @@ AMP_JNI(void, nativePrepare)(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle,
                              jdouble sampleRate, jint maxBlockSize) {
   HandleRef h(handle);
   if (!h) return;
+  if (h->engine.isRunning() || h->usbEngine.isRunning()) return;
   const double sr = (std::isfinite(sampleRate) && sampleRate > 1000.0) ? sampleRate : 48000.0;
   h->engine.prepareChain(sr, std::clamp(static_cast<int>(maxBlockSize), 64, 8192));
 }
 
 AMP_JNI(void, nativeReset)(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
   HandleRef h(handle);
-  if (h) h->engine.resetChain();
+  if (!h) return;
+  if (h->usingDirectUsb.load(std::memory_order_acquire)) {
+    h->usbEngine.resetChain();
+  } else {
+    h->engine.resetChain();
+  }
 }
 
 AMP_JNI(jobject, nativeStartAudioStream)(JNIEnv* env, jobject /*thiz*/, jlong handle,
@@ -535,6 +566,8 @@ AMP_JNI(jobject, nativeStartAudioStream)(JNIEnv* env, jobject /*thiz*/, jlong ha
     s.errorMessage = "Native amp engine is closed";
     return makeStatus(env, s);
   }
+  h->usbEngine.stop();
+  h->usingDirectUsb.store(false, std::memory_order_release);
   const AndroidAudioStatus s =
       h->engine.start(liveInput == JNI_TRUE, inputDeviceId, outputDeviceId,
                       std::clamp(static_cast<int>(bufferFrames), 16, 4096),
@@ -544,20 +577,61 @@ AMP_JNI(jobject, nativeStartAudioStream)(JNIEnv* env, jobject /*thiz*/, jlong ha
   return makeStatus(env, s);
 }
 
+AMP_JNI(jobject, nativeStartDirectUsbAudioStream)(JNIEnv* env, jobject /*thiz*/,
+                                                  jlong handle, jint usbFd,
+                                                  jbyteArray rawDescriptors,
+                                                  jint bufferFrames,
+                                                  jint preferredSampleRate) {
+  HandleRef h(handle);
+  if (!h) {
+    AndroidAudioStatus s;
+    s.errorCode = -1;
+    s.errorMessage = "Native amp engine is closed";
+    return makeStatus(env, s);
+  }
+  h->engine.stop();
+  h->usbEngine.stop();
+  const std::vector<uint8_t> bytes = byteArray(env, rawDescriptors);
+  const AndroidAudioStatus s = h->usbEngine.start(
+      static_cast<int32_t>(usbFd), bytes.data(), bytes.size(),
+      std::clamp(static_cast<int>(bufferFrames), 16, 4096),
+      static_cast<int32_t>(preferredSampleRate));
+  h->usingDirectUsb.store(s.running, std::memory_order_release);
+  return makeStatus(env, s);
+}
+
+AMP_JNI(jstring, nativeGetDirectUsbDiagnostics)(JNIEnv* env, jobject /*thiz*/,
+                                                jlong handle) {
+  HandleRef h(handle);
+  if (!h) return toJString(env, "");
+  return toJString(env, h->usbEngine.lastDiagnosticSummary());
+}
+
 AMP_JNI(void, nativeStopAudioStream)(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
   HandleRef h(handle);
-  if (h) h->engine.stop();
+  if (!h) return;
+  h->usbEngine.stop();
+  h->engine.stop();
+  h->usingDirectUsb.store(false, std::memory_order_release);
 }
 
 AMP_JNI(jboolean, nativeIsAudioStreamRunning)(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
   HandleRef h(handle);
-  return (h && h->engine.isRunning()) ? JNI_TRUE : JNI_FALSE;
+  if (!h) return JNI_FALSE;
+  const bool running = h->usingDirectUsb.load(std::memory_order_acquire)
+                           ? h->usbEngine.isRunning()
+                           : h->engine.isRunning();
+  return running ? JNI_TRUE : JNI_FALSE;
 }
 
 AMP_JNI(jboolean, nativeIsAudioStreamDisconnected)(JNIEnv* /*env*/, jobject /*thiz*/,
                                                    jlong handle) {
   HandleRef h(handle);
-  return (h && h->engine.isDisconnected()) ? JNI_TRUE : JNI_FALSE;
+  if (!h) return JNI_FALSE;
+  const bool disc = h->usingDirectUsb.load(std::memory_order_acquire)
+                        ? h->usbEngine.isDisconnected()
+                        : h->engine.isDisconnected();
+  return disc ? JNI_TRUE : JNI_FALSE;
 }
 
 AMP_JNI(jobject, nativeGetAudioStatus)(JNIEnv* env, jobject /*thiz*/, jlong handle) {
@@ -568,7 +642,10 @@ AMP_JNI(jobject, nativeGetAudioStatus)(JNIEnv* env, jobject /*thiz*/, jlong hand
     s.errorMessage = "Native amp engine is closed";
     return makeStatus(env, s);
   }
-  return makeStatus(env, h->engine.status());
+  const AndroidAudioStatus s = h->usingDirectUsb.load(std::memory_order_acquire)
+                                   ? h->usbEngine.status()
+                                   : h->engine.status();
+  return makeStatus(env, s);
 }
 
 // MARK: - Wait-free parameter push
@@ -835,8 +912,8 @@ AMP_JNI(void, nativeProcessOffline)(JNIEnv* env, jobject /*thiz*/, jlong handle,
   std::vector<float> oL(static_cast<size_t>(frames), 0.0f);
   std::vector<float> oR(static_cast<size_t>(frames), 0.0f);
   HandleRef h(handle);
-  if (h) {
-    // Refused (outputs stay silent) while AAudio streams are live.
+  if (h && !h->usbEngine.isRunning()) {
+    // Refused (outputs stay silent) while AAudio or Direct USB streams are live.
     (void)h->engine.processOffline(inL ? l.data() : nullptr, inR ? r.data() : nullptr,
                                    oL.data(), oR.data(), static_cast<int32_t>(frames));
   }

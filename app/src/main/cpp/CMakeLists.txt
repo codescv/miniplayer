@@ -10,6 +10,7 @@ add_library(miniplayer_amp SHARED
     NamModelEngine.cc
     AmpSignalChain.cc
     AndroidAudioEngine.cc
+    DirectUsbAudioEngine.cc
     JniAmpBridge.cc
 )
 

@@ -307,6 +307,14 @@ class MiniPlayerViewModel(application: Application) : AndroidViewModel(applicati
                     is ToneNotice.ArrangementsImported -> s.fmt(s.toneNoticeArrangementsImportedTpl, notice.count)
                     is ToneNotice.PackLoaded -> s.fmt(s.tone3000PackLoadedBannerTpl, notice.title, notice.count)
                     is ToneNotice.UsbHotInputAutoTrimApplied -> s.fmt(s.toneNoticeUsbAutoTrimTpl, notice.trimDb)
+                    is ToneNotice.DirectUsbActive -> s.fmt(
+                        s.toneNoticeDirectUsbActiveTpl,
+                        notice.deviceName,
+                        notice.bitDepth,
+                        GuitarRigController.formatSampleRateKhz(notice.sampleRateHz),
+                    )
+                    is ToneNotice.DirectUsbFallback -> s.fmt(s.toneNoticeDirectUsbFallbackTpl, notice.reason)
+                    is ToneNotice.DirectUsbPermissionDenied -> s.toneNoticeDirectUsbPermDenied
                     is ToneNotice.RawError -> notice.message
                 }
                 if (text.isNotBlank()) {
