@@ -756,6 +756,247 @@ class GuitarRigControllerTest {
         assertEquals(1, fakeDirectUsb.closeCount)
     }
 
+    @Test
+    fun experimentalDirectUsb_fallbackSuppressesRedundantReprobesDuringRoutineLiveControls() {
+        fakeFgs.permissionGranted = true
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "USB-Audio - Audient iD14",
+            outputName = "USB-Audio - Audient iD14",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            inputDeviceId = 1595,
+            outputDeviceId = 1584,
+            inputChannelCount = 2,
+        )
+        fakeDirectUsb.deviceInfo = DirectUsbDeviceInfo(
+            deviceId = 4004,
+            deviceName = "/dev/bus/usb/001/005",
+            productName = "Audient iD14",
+            vendorId = 0x2708,
+            productId = 0x0008,
+            hasPermission = true,
+            audioInterfaceCount = 3,
+        )
+        fakeDirectUsb.unavailableReason = "UAC2 device not supported by Tier-0 UAC1 engine"
+
+        val notices = mutableListOf<ToneNotice>()
+        val collectJob = scope.launch { controller.notices.collect { notices.add(it) } }
+        try {
+            controller.refreshAudioRoute(autoRecognizeInterface = false)
+            controller.updateIOSettings { it.copy(experimentalDirectUsb = true) }
+
+            // Start via Tuner first -> probes Direct USB once, falls back to AAudio, emits 1 notice.
+            controller.toggleTuner()
+            assertFalse(controller.uiState.value.directUsbActive)
+            assertEquals(1, fakeDirectUsb.openCount)
+            assertEquals(1, fakeEngine.startStreamCount)
+            assertEquals(1, notices.count { it is ToneNotice.DirectUsbFallback })
+
+            // Turning Live Monitor on while Tuner is already streaming MUST NOT restart AAudio or re-probe USB.
+            controller.setLiveMonitor(true)
+            assertTrue(controller.uiState.value.liveMonitorEnabled)
+            assertEquals(1, fakeDirectUsb.openCount)
+            assertEquals(1, fakeEngine.startStreamCount)
+            assertEquals(1, notices.count { it is ToneNotice.DirectUsbFallback })
+
+            // Starting DI recording MUST NOT restart AAudio or re-probe USB.
+            controller.toggleRecordDI()
+            assertTrue(controller.uiState.value.isRecordingDI)
+            assertEquals(1, fakeDirectUsb.openCount)
+            assertEquals(1, fakeEngine.startStreamCount)
+            assertEquals(1, notices.count { it is ToneNotice.DirectUsbFallback })
+            controller.toggleRecordDI()
+
+            // Switching built-in audition mode while Live Monitor is active MUST NOT restart AAudio or re-probe USB.
+            controller.setAuditionMode(ToneAuditionMode.BUILT_IN_JROCK)
+            assertEquals(ToneAuditionMode.BUILT_IN_JROCK, controller.uiState.value.auditionMode)
+            assertEquals(1, fakeDirectUsb.openCount)
+            assertEquals(1, fakeEngine.startStreamCount)
+            assertEquals(1, notices.count { it is ToneNotice.DirectUsbFallback })
+        } finally {
+            collectJob.cancel()
+        }
+    }
+
+    @Test
+    fun experimentalDirectUsb_permissionRequiredAndNativeStartFailureAlsoSuppressRoutineReprobes() {
+        fakeFgs.permissionGranted = true
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "USB-Audio - RODE AI-1",
+            outputName = "USB-Audio - RODE AI-1",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            inputDeviceId = 1595,
+            outputDeviceId = 1584,
+            inputChannelCount = 1,
+        )
+        fakeDirectUsb.deviceInfo = DirectUsbDeviceInfo(
+            deviceId = 4005,
+            deviceName = "/dev/bus/usb/001/006",
+            productName = "RODE AI-1",
+            vendorId = 0x19f7,
+            productId = 0x000a,
+            hasPermission = false,
+            audioInterfaceCount = 3,
+        )
+
+        val notices = mutableListOf<ToneNotice>()
+        val collectJob = scope.launch { controller.notices.collect { notices.add(it) } }
+        try {
+            controller.updateIOSettings { it.copy(experimentalDirectUsb = true) }
+            fakeDirectUsb.deliverPermissionResult(false)
+
+            // 1. PermissionRequired fallback -> routine live controls keep AAudio intact without re-probing.
+            controller.setLiveMonitor(true)
+            assertFalse(controller.uiState.value.directUsbActive)
+            assertEquals(1, fakeDirectUsb.openCount)
+            assertEquals(1, fakeEngine.startStreamCount)
+
+            controller.toggleRecordDI()
+            controller.toggleRecordDI()
+            controller.setAuditionMode(ToneAuditionMode.BUILT_IN_JROCK)
+            assertEquals(1, fakeDirectUsb.openCount)
+            assertEquals(1, fakeEngine.startStreamCount)
+
+            // 2. Granting permission clears suppression and explicitly retries via forceRebuild=true;
+            //    if native startDirectUsbAudioStream() fails, suppression engages again for that device.
+            fakeEngine.directUsbFailReason = "Direct USB ISO start failed"
+            fakeDirectUsb.deviceInfo = fakeDirectUsb.deviceInfo!!.copy(hasPermission = true)
+            controller.requestDirectUsbPermission(4005)
+            fakeDirectUsb.deliverPermissionResult(true)
+            assertFalse(controller.uiState.value.directUsbActive)
+            assertEquals(2, fakeDirectUsb.openCount)
+            assertEquals(1, fakeEngine.startDirectUsbCount)
+            assertEquals(2, fakeEngine.startStreamCount)
+            assertEquals(1, notices.count { it is ToneNotice.DirectUsbFallback })
+
+            // Routine controls after native start failure MUST NOT tear down AAudio or re-detach USB.
+            controller.toggleRecordDI()
+            controller.toggleRecordDI()
+            controller.setAuditionMode(ToneAuditionMode.BUILT_IN_BLUES)
+            assertEquals(2, fakeDirectUsb.openCount)
+            assertEquals(1, fakeEngine.startDirectUsbCount)
+            assertEquals(2, fakeEngine.startStreamCount)
+            assertEquals(1, notices.count { it is ToneNotice.DirectUsbFallback })
+        } finally {
+            collectJob.cancel()
+        }
+    }
+
+    @Test
+    fun experimentalDirectUsb_fallbackSuppressionResetsOnSettingsToggleAndUsbRouteChange() {
+        fakeFgs.permissionGranted = true
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "USB-Audio - RODE AI-1",
+            outputName = "USB-Audio - RODE AI-1",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            inputDeviceId = 1595,
+            outputDeviceId = 1584,
+            inputChannelCount = 1,
+        )
+        fakeDirectUsb.deviceInfo = DirectUsbDeviceInfo(
+            deviceId = 5001,
+            deviceName = "/dev/bus/usb/001/007",
+            productName = "RODE AI-1",
+            vendorId = 0x19f7,
+            productId = 0x000a,
+            hasPermission = true,
+            audioInterfaceCount = 3,
+        )
+        fakeDirectUsb.unavailableReason = "Temporary USB open failure"
+
+        controller.updateIOSettings { it.copy(experimentalDirectUsb = true) }
+        controller.setLiveMonitor(true)
+        assertFalse(controller.uiState.value.directUsbActive)
+        assertEquals(1, fakeDirectUsb.openCount)
+        assertEquals(1, fakeEngine.startStreamCount)
+
+        // Toggling experimentalDirectUsb off and back on resets suppression and retries Direct USB.
+        fakeDirectUsb.unavailableReason = null
+        controller.updateIOSettings { it.copy(experimentalDirectUsb = false) }
+        controller.updateIOSettings { it.copy(experimentalDirectUsb = true) }
+        assertTrue("Direct USB must retry after toggling setting off/on", controller.uiState.value.directUsbActive)
+        assertEquals(2, fakeDirectUsb.openCount)
+        assertEquals(1, fakeEngine.startDirectUsbCount)
+
+        // Force another fallback, then swap USB interface (route change) -> suppression must reset.
+        fakeDirectUsb.unavailableReason = "UAC2 device"
+        controller.updateIOSettings { it.copy(bufferFrames = 128) } // forceRebuild=true
+        assertFalse(controller.uiState.value.directUsbActive)
+        assertEquals(3, fakeDirectUsb.openCount)
+
+        fakeDirectUsb.unavailableReason = null
+        fakeDirectUsb.deviceInfo = DirectUsbDeviceInfo(
+            deviceId = 5002,
+            deviceName = "/dev/bus/usb/001/008",
+            productName = "RODE AI-1",
+            vendorId = 0x19f7,
+            productId = 0x000a,
+            hasPermission = true,
+            audioInterfaceCount = 3,
+        )
+        fakeRoute.currentSummary = fakeRoute.currentSummary.copy(inputDeviceId = 1605, outputDeviceId = 1604)
+        controller.onSystemAudioRouteChanged()
+        assertTrue("Direct USB must retry after USB route/device change", controller.uiState.value.directUsbActive)
+        assertEquals(4, fakeDirectUsb.openCount)
+        assertEquals(2, fakeEngine.startDirectUsbCount)
+    }
+
+    @Test
+    fun experimentalDirectUsb_backingTrackYieldDoesNotSuppressReclaimWhenBackingPauses() {
+        fakeFgs.permissionGranted = true
+        fakeRoute.currentSummary = AudioRouteSummary(
+            inputName = "USB-Audio - RODE AI-1",
+            outputName = "USB-Audio - RODE AI-1",
+            isUSBInterface = true,
+            isWiredSafeOutput = true,
+            isBuiltInSpeaker = false,
+            inputDeviceId = 1595,
+            outputDeviceId = 1584,
+            inputChannelCount = 1,
+        )
+        fakeDirectUsb.deviceInfo = DirectUsbDeviceInfo(
+            deviceId = 6001,
+            deviceName = "/dev/bus/usb/001/009",
+            productName = "RODE AI-1",
+            vendorId = 0x19f7,
+            productId = 0x000a,
+            hasPermission = true,
+            audioInterfaceCount = 3,
+        )
+        val playback = FakeGuitarPlaybackPort()
+        controller.bindPlaybackPort(playback)
+        controller.updateIOSettings { it.copy(experimentalDirectUsb = true) }
+        controller.setLiveMonitor(true)
+        assertTrue(controller.uiState.value.directUsbActive)
+        assertEquals(1, fakeEngine.startDirectUsbCount)
+
+        // Starting backing track yields Direct USB to AAudio SHARED (NOT a failure).
+        playback.playbackSnapshot.value = PlaybackSnapshot(isPlaying = true)
+        assertFalse(controller.uiState.value.directUsbActive)
+        assertEquals(1, fakeEngine.startStreamCount)
+
+        // Routine live control while backing is STILL playing keeps AAudio SHARED without rebuilding.
+        controller.toggleRecordDI()
+        assertEquals(1, fakeEngine.startStreamCount)
+        assertEquals(1, fakeEngine.startDirectUsbCount)
+        controller.toggleRecordDI()
+
+        // Pausing backing track leaves device unsuppressed, so a subsequent engageLiveStream(forceRebuild=false)
+        // reclaims Tier-0 Direct USB cleanly (no stuck-on-AAudio regression).
+        playback.playbackSnapshot.value = PlaybackSnapshot(isPlaying = false)
+        controller.setAuditionMode(ToneAuditionMode.BUILT_IN_JROCK)
+        assertTrue(
+            "Direct USB must be reclaimable once backing track pauses",
+            controller.uiState.value.directUsbActive,
+        )
+        assertEquals(2, fakeEngine.startDirectUsbCount)
+    }
+
     // MARK: - Fakes
 
     private class FakeAmpEnginePort : AmpEnginePort {
@@ -994,6 +1235,9 @@ class GuitarRigControllerTest {
 
     private class FakeDirectUsbAudioPort : DirectUsbAudioPort {
         var deviceInfo: DirectUsbDeviceInfo? = null
+        var unavailableReason: String? = null
+        var unavailableDetachedKernel: Boolean = false
+        var openCount = 0
         var permissionRequestCount = 0
         var closeCount = 0
         private var pendingPermissionCb: ((Boolean) -> Unit)? = null
@@ -1002,8 +1246,17 @@ class GuitarRigControllerTest {
         override fun findAudioDevice(preferredNameHint: String?): DirectUsbDeviceInfo? = deviceInfo
 
         override fun openForDirectAudio(preferredNameHint: String?): DirectUsbOpenResult {
+            openCount++
             val info = deviceInfo ?: return DirectUsbOpenResult.Unavailable("No USB device")
             if (!info.hasPermission) return DirectUsbOpenResult.PermissionRequired(info)
+            val fail = unavailableReason
+            if (fail != null) {
+                return DirectUsbOpenResult.Unavailable(
+                    reason = fail,
+                    device = info,
+                    detachedKernel = unavailableDetachedKernel,
+                )
+            }
             return DirectUsbOpenResult.Opened(
                 object : DirectUsbConnectionHandle {
                     override val fd: Int = 99

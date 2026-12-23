@@ -163,6 +163,7 @@ class GuitarRigController(
     @Volatile private var activeDirectUsbHandle: DirectUsbConnectionHandle? = null
     @Volatile private var lastDirectUsbDiagLine: String = ""
     @Volatile private var directUsbPermissionRequestedForDeviceId: Int = -1
+    @Volatile private var directUsbFallbackSuppressedIdentity: String? = null
     private val streamOpGen = AtomicLong(0L)
     @Volatile private var streamRebuildPending: Boolean = false
     private var consecutiveHalClipPolls: Int = 0
@@ -1089,12 +1090,14 @@ class GuitarRigController(
         val needsLiveInput = curState.liveMonitorEnabled || curState.isRecordingDI || curState.tunerVisible
         if (!old.experimentalDirectUsb && updated.experimentalDirectUsb) {
             directUsbPermissionRequestedForDeviceId = -1
+            directUsbFallbackSuppressedIdentity = null
             val dev = directUsbPort.findAudioDevice(curState.routeSummary.inputName)
             _uiState.update { it.copy(directUsbDevice = dev) }
             if (dev != null && !dev.hasPermission && !needsLiveInput) {
                 requestDirectUsbPermission(dev.deviceId)
             }
         } else if (old.experimentalDirectUsb && !updated.experimentalDirectUsb) {
+            directUsbFallbackSuppressedIdentity = null
             _uiState.update { it.copy(directUsbStatusSummary = "") }
         }
         if (needsLiveInput && streamConfigChanged) {
@@ -1364,6 +1367,7 @@ class GuitarRigController(
                 if (!granted) {
                     emitNotice(ToneNotice.DirectUsbPermissionDenied)
                 } else {
+                    directUsbFallbackSuppressedIdentity = null
                     val cur = _uiState.value
                     val needsLive = cur.liveMonitorEnabled || cur.isRecordingDI || cur.tunerVisible
                     if (needsLive && cur.ioSettings.experimentalDirectUsb) {
@@ -1413,11 +1417,21 @@ class GuitarRigController(
         return if (streamOpGen.get() == opGen) latest else fallbackRoute
     }
 
+    private fun resolveDirectUsbIdentity(
+        route: AudioRouteSummary,
+        device: DirectUsbDeviceInfo?,
+    ): String? = when {
+        device != null -> "usb:${device.deviceId}"
+        route.isUSBInterface -> "route:${route.inputDeviceId}:${route.outputDeviceId}"
+        else -> null
+    }
+
     private sealed class DirectUsbEngageOutcome {
         data object NotAttempted : DirectUsbEngageOutcome()
         data class Active(val device: DirectUsbDeviceInfo) : DirectUsbEngageOutcome()
         data class NeedPermission(val device: DirectUsbDeviceInfo) : DirectUsbEngageOutcome()
-        data class Fallback(val reason: String) : DirectUsbEngageOutcome()
+        data class Fallback(val reason: String, val device: DirectUsbDeviceInfo? = null) : DirectUsbEngageOutcome()
+        data class BackingYield(val reason: String) : DirectUsbEngageOutcome()
     }
 
     private data class LiveEngageResult(
@@ -1458,8 +1472,19 @@ class GuitarRigController(
         val allowExclusiveOutput = !backingPlaying
         val directUsbEnabled = _uiState.value.ioSettings.experimentalDirectUsb
         val usbDeviceHint = directUsbPort.findAudioDevice(initialRoute.inputName)
+        val currentUsbIdentity = resolveDirectUsbIdentity(initialRoute, usbDeviceHint)
+        if (forceRebuild) {
+            directUsbFallbackSuppressedIdentity = null
+        } else if (directUsbFallbackSuppressedIdentity != null &&
+            directUsbFallbackSuppressedIdentity != currentUsbIdentity
+        ) {
+            directUsbFallbackSuppressedIdentity = null
+        }
+        val directUsbFallbackSuppressed = currentUsbIdentity != null &&
+            directUsbFallbackSuppressedIdentity == currentUsbIdentity
         val wantDirectUsb = directUsbEnabled &&
             !backingPlaying &&
+            !directUsbFallbackSuppressed &&
             (initialRoute.isUSBInterface || directUsbSessionActive || usbDeviceHint != null)
 
         val alreadyRunningSame = !forceRebuild &&
@@ -1538,7 +1563,7 @@ class GuitarRigController(
                                     "FALLBACK dev=${handle.device.productName}(${handle.device.vidPidHex}) " +
                                         "claim=[${handle.claimedInterfacesSummary}] reason=\"$reason\" $diag"
                                 AppDiagLog.log(AppDiagLog.TAG_GUITAR, "directUsbFallback $lastDirectUsbDiagLine")
-                                directOutcome = DirectUsbEngageOutcome.Fallback(reason)
+                                directOutcome = DirectUsbEngageOutcome.Fallback(reason, handle.device)
                             }
                         }
 
@@ -1553,12 +1578,12 @@ class GuitarRigController(
                             if (openRes.detachedKernel) needAlsaReattachDelay = true
                             lastDirectUsbDiagLine = "UNAVAILABLE reason=\"${openRes.reason}\""
                             AppDiagLog.log(AppDiagLog.TAG_GUITAR, "directUsb $lastDirectUsbDiagLine")
-                            directOutcome = DirectUsbEngageOutcome.Fallback(openRes.reason)
+                            directOutcome = DirectUsbEngageOutcome.Fallback(openRes.reason, openRes.device)
                         }
                     }
                 } else if (directUsbEnabled && backingPlaying && (initialRoute.isUSBInterface || wasDirect)) {
                     lastDirectUsbDiagLine = "YIELD_FOR_BACKING_TRACK"
-                    directOutcome = DirectUsbEngageOutcome.Fallback("Backing track active (AAudio SHARED)")
+                    directOutcome = DirectUsbEngageOutcome.BackingYield("Backing track active (AAudio SHARED)")
                 }
 
                 val effectiveRoute = if (needAlsaReattachDelay) {
@@ -1666,6 +1691,7 @@ class GuitarRigController(
             )
             when (val out = result.directOutcome) {
                 is DirectUsbEngageOutcome.Active -> {
+                    directUsbFallbackSuppressedIdentity = null
                     val bitDepth = when (status.inputFormatActual) {
                         3 -> 24
                         4 -> 32
@@ -1683,6 +1709,7 @@ class GuitarRigController(
                 }
 
                 is DirectUsbEngageOutcome.NeedPermission -> {
+                    directUsbFallbackSuppressedIdentity = resolveDirectUsbIdentity(route, out.device)
                     _uiState.update {
                         it.copy(
                             directUsbActive = false,
@@ -1696,6 +1723,8 @@ class GuitarRigController(
                 }
 
                 is DirectUsbEngageOutcome.Fallback -> {
+                    directUsbFallbackSuppressedIdentity =
+                        resolveDirectUsbIdentity(route, out.device ?: usbDeviceHint)
                     _uiState.update {
                         it.copy(
                             directUsbActive = false,
@@ -1704,6 +1733,17 @@ class GuitarRigController(
                     }
                     if (!backingPlaying) {
                         emitNotice(ToneNotice.DirectUsbFallback(out.reason))
+                    }
+                }
+
+                is DirectUsbEngageOutcome.BackingYield -> {
+                    // Backing-track yield is temporary, NOT a Direct USB failure; keep suppression clear
+                    // so pausing the backing track can reclaim Direct USB cleanly.
+                    _uiState.update {
+                        it.copy(
+                            directUsbActive = false,
+                            directUsbStatusSummary = out.reason,
+                        )
                     }
                 }
 
@@ -1977,6 +2017,8 @@ class GuitarRigController(
         if (!disconnected && !deviceChanged) {
             return
         }
+
+        directUsbFallbackSuppressedIdentity = null
 
         // Immediate feedback safety check on unplug before debounce
         val s = _uiState.value
