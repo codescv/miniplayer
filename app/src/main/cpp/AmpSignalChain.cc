@@ -28,6 +28,17 @@ inline float sanitizeSample(float x) { return std::isfinite(x) ? x : 0.0f; }
 // Official NAM loudness reference (dB) used to normalize captured amp output.
 constexpr float kNamTargetLoudnessDb = -18.0f;
 
+// Computes per-amp NAM loudness normalization (dB) relative to the -18 dB
+// reference, clamped to [-18, +12] dB. Baked atomically into each amp
+// `SampleRateAdaptedNam` (never applied to pedals or `FallbackTubeAmp`) so
+// both sides of a 20 ms hot-swap crossfade carry their own normalization gain.
+inline float computeAmpLoudnessNormDb(const NamMetadata& meta) {
+  if (!meta.hasLoudness) return 0.0f;
+  const float loudness = static_cast<float>(meta.loudness);
+  if (!std::isfinite(loudness)) return 0.0f;
+  return std::clamp(kNamTargetLoudnessDb - loudness, -18.0f, 12.0f);
+}
+
 // Real-time-safe lock-free peak-hold accumulation: raises `target` to `value`
 // if larger. The UI thread drains it with `exchange(0)` so every transient
 // between meter polls is captured.
@@ -1621,8 +1632,9 @@ bool AmpSignalChain::loadAmpNamFile(const std::string& path,
   if (!model) return false;
   model->prewarm();
   if (outMeta) *outMeta = model->metadata();
+  const float loudnessNormDb = computeAmpLoudnessNormDb(model->metadata());
   auto adapted = std::make_shared<SampleRateAdaptedNam>(
-      std::move(model), curSr, curMaxBlk, stageCompensationDb);
+      std::move(model), curSr, curMaxBlk, stageCompensationDb, loudnessNormDb);
   impl_->ampNamSlot.stage(std::move(adapted));
   return true;
 }
@@ -1636,8 +1648,9 @@ bool AmpSignalChain::loadAmpNamJson(const std::string& jsonText,
   if (!model) return false;
   model->prewarm();
   if (outMeta) *outMeta = model->metadata();
+  const float loudnessNormDb = computeAmpLoudnessNormDb(model->metadata());
   auto adapted = std::make_shared<SampleRateAdaptedNam>(
-      std::move(model), curSr, curMaxBlk, stageCompensationDb);
+      std::move(model), curSr, curMaxBlk, stageCompensationDb, loudnessNormDb);
   impl_->ampNamSlot.stage(std::move(adapted));
   return true;
 }
@@ -1652,8 +1665,9 @@ bool AmpSignalChain::loadAmpNamJsonBytes(const uint8_t* data, size_t size,
   if (!model) return false;
   model->prewarm();
   if (outMeta) *outMeta = model->metadata();
+  const float loudnessNormDb = computeAmpLoudnessNormDb(model->metadata());
   auto adapted = std::make_shared<SampleRateAdaptedNam>(
-      std::move(model), curSr, curMaxBlk, stageCompensationDb);
+      std::move(model), curSr, curMaxBlk, stageCompensationDb, loudnessNormDb);
   impl_->ampNamSlot.stage(std::move(adapted));
   return true;
 }
@@ -2154,7 +2168,10 @@ void AmpSignalChain::processStereo(const float* inL, const float* inR,
       }
     }
 
-    // 4. NAM Amp Head Block (with input_level_dbu calibration & trim)
+    // 4. NAM Amp Head Block (with input_level_dbu calibration & trim).
+    // Per-amp NAM loudness normalization is baked into each
+    // `SampleRateAdaptedNam` at load time so hot-swap crossfades never apply
+    // the incoming amp's normalization gain to the fading-out amp or fallback.
     if (p.ampEnabled) {
       impl_->ampNamSlot.pollStaged();
       float calDb = 0.0f;
@@ -2165,18 +2182,8 @@ void AmpSignalChain::processStereo(const float* inL, const float* inR,
                   static_cast<float>(amp->metadata().inputLevelDbu);
         }
       }
-      // Official NAM loudness normalization: bring every captured amp with
-      // `metadata.loudness` to the -18 dB reference so hot captures (e.g.
-      // -8.8 dB) don't jump +10 dB over quieter ones.
-      float loudnessNormDb = 0.0f;
-      if (auto* amp = impl_->ampNamSlot.activeRaw();
-          amp != nullptr && amp->metadata().hasLoudness) {
-        loudnessNormDb = std::clamp(
-            kNamTargetLoudnessDb - static_cast<float>(amp->metadata().loudness),
-            -18.0f, 12.0f);
-      }
       const float preAmp = dbToLinear(p.ampInputTrimDb + calDb);
-      const float postAmp = dbToLinear(p.ampOutputDb + loudnessNormDb);
+      const float postAmp = dbToLinear(p.ampOutputDb);
       for (int i = 0; i < n; ++i) scratch[i] = mono[i] * preAmp;
       const uint64_t tAmp0 = monotonicNowNs();
       impl_->ampNamSlot.process(

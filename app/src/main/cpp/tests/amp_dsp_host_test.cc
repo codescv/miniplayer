@@ -1327,6 +1327,309 @@ void testUsbAudioDescriptorsRodeAi1Uac1Uac2AndEdgeCases() {
   CHECK(pkts[0] == 48 && pkts[1] == 48);
 }
 
+void testAmpLoudnessNormCrossfadeContinuityAndClamping() {
+  constexpr double kSr = 48000.0;
+  constexpr int kBlock = 64;
+  constexpr int kSettleFrames = 4096;
+  constexpr int kMeasureFrames = 4096;
+  constexpr int kXfadeFrames = 960;  // 20 ms @ 48 kHz
+
+  auto makeAmpOnlyParams = []() {
+    AmpChainParams p = cleanBypassParams();
+    p.ampEnabled = true;
+    p.ampOutputDb = 0.0f;
+    p.masterGainLinear = 0.2f;  // well below soft limiter threshold (0.85)
+    return p;
+  };
+
+  auto linearNamJson = [](float weight, double loudnessDb) {
+    char buf[512];
+    std::snprintf(
+        buf, sizeof(buf),
+        R"({"version":"0.5.4","architecture":"Linear","metadata":{"loudness":%.4f},"config":{"receptive_field":1,"bias":false},"weights":[%.8f],"sample_rate":48000})",
+        loudnessDb, weight);
+    return std::string(buf);
+  };
+
+  auto windowPeak = [](const std::vector<float>& v, int start, int count) {
+    float p = 0.0f;
+    for (int i = start; i < start + count; ++i) p = std::max(p, std::fabs(v[i]));
+    return p;
+  };
+  auto windowRms = [](const std::vector<float>& v, int start, int count) {
+    double s = 0.0;
+    for (int i = start; i < start + count; ++i) s += static_cast<double>(v[i]) * v[i];
+    return static_cast<float>(std::sqrt(s / std::max(1, count)));
+  };
+
+  // Continuous 220 Hz sine wave (zero phase discontinuity across segments).
+  auto sineSegment = [&](int startSample, int count, float amp) {
+    std::vector<float> s(static_cast<size_t>(count), 0.0f);
+    for (int i = 0; i < count; ++i) {
+      s[i] = amp * static_cast<float>(
+                       std::sin(2.0 * M_PI * 220.0 * static_cast<double>(startSample + i) / kSr));
+    }
+    return s;
+  };
+
+  // 1. Real bundled hot amp (`amp_plexi_driven.nam`, loudness = -7.66 dB) <->
+  //    quiet clean amp (`amp_jc120_clean.nam`, loudness = -30.96 dB) in BOTH directions.
+  {
+    const auto hotBytes = readBytes(gAssetRoot / "nam" / "amp_plexi_driven.nam");
+    const auto cleanBytes = readBytes(gAssetRoot / "nam" / "amp_jc120_clean.nam");
+    CHECK(!hotBytes.empty() && !cleanBytes.empty());
+
+    AmpSignalChain chain(kSr, 256);
+    chain.updateParams(makeAmpOnlyParams());
+    NamMetadata hotMeta, cleanMeta;
+    CHECK(chain.loadAmpNamJsonBytes(hotBytes.data(), hotBytes.size(), &hotMeta));
+    CHECK(hotMeta.hasLoudness && std::fabs(hotMeta.loudness - (-7.66)) < 0.2);
+
+    int cursor = 0;
+    auto runSeg = [&](int frames) {
+      const auto in = sineSegment(cursor, frames, 0.05f);
+      cursor += frames;
+      std::vector<float> l, r;
+      renderBlocks(chain, &in, frames, kBlock, l, r);
+      CHECK(allFinite(l));
+      return l;
+    };
+
+    // Settle & measure hot amp steady state.
+    (void)runSeg(kSettleFrames);
+    const auto hotSteady = runSeg(kMeasureFrames);
+    const float steadyPeakHot = peakAbs(hotSteady);
+    const float steadyRmsHot = windowRms(hotSteady, 0, kMeasureFrames);
+    CHECK_MSG(steadyPeakHot > 1e-3f && steadyPeakHot < 0.5f, "steadyPeakHot=%g", steadyPeakHot);
+
+    // Hot -> Clean swap: capture 20 ms crossfade + new steady state.
+    CHECK(chain.loadAmpNamJsonBytes(cleanBytes.data(), cleanBytes.size(), &cleanMeta));
+    CHECK(cleanMeta.hasLoudness && std::fabs(cleanMeta.loudness - (-30.96)) < 0.2);
+    const auto xfadeHotToClean = runSeg(kXfadeFrames);
+    (void)runSeg(kSettleFrames);
+    const auto cleanSteady = runSeg(kMeasureFrames);
+    const float steadyPeakClean = peakAbs(cleanSteady);
+    const float steadyRmsClean = windowRms(cleanSteady, 0, kMeasureFrames);
+    CHECK_MSG(steadyPeakClean > 1e-3f && steadyPeakClean < 0.5f, "steadyPeakClean=%g",
+              steadyPeakClean);
+
+    const float xfadePeakH2C = peakAbs(xfadeHotToClean);
+    const float maxSteady = std::max(steadyPeakHot, steadyPeakClean);
+    const float overshootRatio = xfadePeakH2C / std::max(maxSteady, 1e-9f);
+    const float overshootDb = 20.0f * std::log10(std::max(overshootRatio, 1e-9f));
+    std::printf(
+        "    [Real NAM] Hot->Clean: steadyHot=%.4f steadyClean=%.4f xfadePeak=%.4f (%.2fx / %+.2f dB)\n",
+        steadyPeakHot, steadyPeakClean, xfadePeakH2C, overshootRatio, overshootDb);
+    CHECK_MSG(xfadePeakH2C <= 1.15f * maxSteady,
+              "Hot->Clean crossfade blast: xfadePeak=%.4f > 1.15 * maxSteady=%.4f (%+.2f dB)",
+              xfadePeakH2C, 1.15f * maxSteady, overshootDb);
+
+    // Clean -> Hot reverse swap: first 5 ms (256 samples, wOld >= 0.83) must NOT suffer a
+    // -22.3 dB dropout notch, nor overshoot either steady peak.
+    CHECK(chain.loadAmpNamJsonBytes(hotBytes.data(), hotBytes.size()));
+    const auto xfadeCleanToHot = runSeg(kXfadeFrames);
+    const float xfadePeakC2H = peakAbs(xfadeCleanToHot);
+    const float firstQuarterRmsC2H = windowRms(xfadeCleanToHot, 0, 256);
+    const float notchRatio = firstQuarterRmsC2H / std::max(steadyRmsClean, 1e-9f);
+    const float notchDb = 20.0f * std::log10(std::max(notchRatio, 1e-9f));
+    std::printf(
+        "    [Real NAM] Clean->Hot: steadyRmsClean=%.4f steadyRmsHot=%.4f first5msRms=%.4f (%+.2f dB) xfadePeak=%.4f\n",
+        steadyRmsClean, steadyRmsHot, firstQuarterRmsC2H, notchDb, xfadePeakC2H);
+    CHECK_MSG(xfadePeakC2H <= 1.15f * maxSteady,
+              "Clean->Hot crossfade spike: xfadePeak=%.4f > 1.15 * maxSteady=%.4f",
+              xfadePeakC2H, 1.15f * maxSteady);
+    CHECK_MSG(firstQuarterRmsC2H >= 0.50f * std::min(steadyRmsClean, steadyRmsHot),
+              "Clean->Hot crossfade dropout notch: first5msRms=%.4f (%+.2f dB vs clean)",
+              firstQuarterRmsC2H, notchDb);
+  }
+
+  // 2. Phase-aligned synthetic Linear NAMs (exact -7.66 dB hot vs -30.96 dB quiet, both
+  //    normalizing to exact unity 1.0x gain): verifies zero blast AND zero dropout notch
+  //    across the entire 20 ms crossfade in both directions.
+  {
+    const float hotRawGain = std::pow(10.0f, 10.34f / 20.0f);    // * -10.34 dB norm = 1.0
+    const float cleanRawGain = std::pow(10.0f, -12.0f / 20.0f);  // * +12.00 dB norm = 1.0
+    const std::string hotJson = linearNamJson(hotRawGain, -7.66);
+    const std::string cleanJson = linearNamJson(cleanRawGain, -30.96);
+
+    AmpSignalChain chain(kSr, 256);
+    chain.updateParams(makeAmpOnlyParams());
+    CHECK(chain.loadAmpNamJson(hotJson));
+
+    int cursor = 0;
+    auto runSeg = [&](int frames) {
+      const auto in = sineSegment(cursor, frames, 0.05f);
+      cursor += frames;
+      std::vector<float> l, r;
+      renderBlocks(chain, &in, frames, kBlock, l, r);
+      CHECK(allFinite(l));
+      return l;
+    };
+
+    (void)runSeg(kSettleFrames);
+    const auto hotSteady = runSeg(kMeasureFrames);
+    const float expectedPeak = 0.05f * 0.2f;  // 0.01 linear
+    const float steadyPeakHot = peakAbs(hotSteady);
+    CHECK_MSG(std::fabs(steadyPeakHot - expectedPeak) < 2e-4f, "synth hot peak=%g", steadyPeakHot);
+
+    // Hot -> Clean
+    CHECK(chain.loadAmpNamJson(cleanJson));
+    const auto xfadeH2C = runSeg(kXfadeFrames);
+    const float peakH2C = peakAbs(xfadeH2C);
+    const float overshootDb = 20.0f * std::log10(std::max(peakH2C / expectedPeak, 1e-9f));
+    std::printf("    [Synthetic] Hot->Clean: expected=%.4f xfadePeak=%.4f (%+.2f dB)\n",
+                expectedPeak, peakH2C, overshootDb);
+    CHECK_MSG(peakH2C <= 1.05f * expectedPeak,
+              "Synthetic Hot->Clean overshoot: %g (%+.2f dB)", peakH2C, overshootDb);
+
+    (void)runSeg(kSettleFrames);
+    const auto cleanSteady = runSeg(kMeasureFrames);
+    CHECK_MSG(std::fabs(peakAbs(cleanSteady) - expectedPeak) < 2e-4f, "synth clean peak=%g",
+              peakAbs(cleanSteady));
+
+    // Clean -> Hot
+    CHECK(chain.loadAmpNamJson(hotJson));
+    const auto xfadeC2H = runSeg(kXfadeFrames);
+    float minWindowRms = 1e9f;
+    const float expectedRms = expectedPeak / std::sqrt(2.0f);
+    for (int off = 0; off + 240 <= kXfadeFrames; off += 120) {
+      minWindowRms = std::min(minWindowRms, windowRms(xfadeC2H, off, 240));
+    }
+    const float dipDb = 20.0f * std::log10(std::max(minWindowRms / expectedRms, 1e-9f));
+    std::printf("    [Synthetic] Clean->Hot: expectedRms=%.4f minXfadeRms=%.4f (%+.2f dB)\n",
+                expectedRms, minWindowRms, dipDb);
+    CHECK_MSG(minWindowRms >= 0.90f * expectedRms,
+              "Synthetic Clean->Hot dropout notch: minRms=%.4f vs expected=%.4f (%+.2f dB)",
+              minWindowRms, expectedRms, dipDb);
+  }
+
+  // 3. FallbackTubeAmp -> Quiet Amp (`amp_jc120_clean.nam` with loudness = -30.96 dB -> +12 dB):
+  //    FallbackTubeAmp must NOT receive the incoming quiet amp's +12 dB normalization gain!
+  {
+    const auto cleanBytes = readBytes(gAssetRoot / "nam" / "amp_jc120_clean.nam");
+    AmpSignalChain chain(kSr, 256);
+    chain.updateParams(makeAmpOnlyParams());
+
+    int cursor = 0;
+    auto runSeg = [&](int frames) {
+      const auto in = sineSegment(cursor, frames, 0.05f);
+      cursor += frames;
+      std::vector<float> l, r;
+      renderBlocks(chain, &in, frames, kBlock, l, r);
+      CHECK(allFinite(l));
+      return l;
+    };
+
+    // Settle FallbackTubeAmp (no NAM loaded).
+    (void)runSeg(kSettleFrames);
+    const auto fbSteady = runSeg(kMeasureFrames);
+    const float steadyPeakFb = peakAbs(fbSteady);
+    CHECK_MSG(steadyPeakFb > 1e-3f && steadyPeakFb < 0.2f, "steadyPeakFb=%g", steadyPeakFb);
+
+    // Hot-swap in quiet clean amp (+12 dB norm).
+    CHECK(chain.loadAmpNamJsonBytes(cleanBytes.data(), cleanBytes.size()));
+    const auto xfadeFbToClean = runSeg(kXfadeFrames);
+    (void)runSeg(kSettleFrames);
+    const auto cleanSteady = runSeg(kMeasureFrames);
+    const float steadyPeakClean = peakAbs(cleanSteady);
+
+    const float xfadePeak = peakAbs(xfadeFbToClean);
+    const float maxSteady = std::max(steadyPeakFb, steadyPeakClean);
+    const float overshootDb = 20.0f * std::log10(std::max(xfadePeak / maxSteady, 1e-9f));
+    std::printf(
+        "    [Fallback->Quiet] fb=%.4f clean=%.4f xfadePeak=%.4f (%+.2f dB)\n",
+        steadyPeakFb, steadyPeakClean, xfadePeak, overshootDb);
+    CHECK_MSG(xfadePeak <= 1.15f * maxSteady,
+              "Fallback->Quiet crossfade spike: xfadePeak=%.4f > 1.15 * maxSteady=%.4f (%+.2f dB)",
+              xfadePeak, 1.15f * maxSteady, overshootDb);
+  }
+
+  // 4. Pedal NAM with loudness = -35.0 dB MUST remain unaffected (no -18 dB norm applied).
+  {
+    const std::string pedalJson = linearNamJson(1.0f, -35.0);
+    for (const bool useBytes : {false, true}) {
+      AmpSignalChain chain(kSr, 256);
+      if (useBytes) {
+        CHECK(chain.loadPedalNamJsonBytes(
+            reinterpret_cast<const uint8_t*>(pedalJson.data()), pedalJson.size()));
+      } else {
+        CHECK(chain.loadPedalNamJson(pedalJson));
+      }
+      AmpChainParams p = cleanBypassParams();
+      p.driveEnabled = true;
+      p.driveMode = DriveMode::PedalNam;
+      p.pedalNamMix = 1.0f;
+      p.pedalNamTone = 0.5f;
+      p.pedalNamInputDb = 0.0f;
+      p.driveLevelDb = 0.0f;
+      p.masterGainLinear = 0.2f;
+      chain.updateParams(p);
+
+      const auto in = sineSegment(0, kSettleFrames + kMeasureFrames, 0.05f);
+      std::vector<float> l, r;
+      renderBlocks(chain, &in, static_cast<int>(in.size()), kBlock, l, r);
+      const float pk = windowPeak(l, kSettleFrames, kMeasureFrames);
+      const float expected = 0.05f * 0.2f;  // unity pedal * 0.2 master = 0.01 (NOT +12 dB = 0.0398!)
+      CHECK_MSG(std::fabs(pk - expected) < 2e-4f,
+                "Pedal NAM (useBytes=%d) unexpectedly loudness-normalized: peak=%.5f expected=%.5f",
+                useBytes ? 1 : 0, pk, expected);
+    }
+  }
+
+  // 5. Independent clamping of `stageCompensationDb` [-18, +18] and `loudnessNormDb` [-18, +12]:
+  //    e.g., stage=+10 dB + loudness=-30 dB (+12 dB norm) => +22 dB total (NOT clamped to +18 dB),
+  //    tested across loadAmpNamJson, loadAmpNamJsonBytes, and loadAmpNamFile.
+  {
+    struct ClampCase {
+      float stageDb;
+      double modelLoudnessDb;
+      float expectedTotalDb;
+    };
+    const std::vector<ClampCase> cases = {
+        {10.0f, -30.0, 22.0f},    // +10 + +12 = +22 dB (exceeds +18 dB!)
+        {25.0f, -40.0, 30.0f},    // clamp(+18) + clamp(+12) = +30 dB
+        {-10.0f, 0.0, -28.0f},    // -10 + -18 = -28 dB (below -18 dB!)
+        {-25.0f, 10.0, -36.0f},   // clamp(-18) + clamp(-18) = -36 dB
+    };
+    for (const auto& c : cases) {
+      const std::string json = linearNamJson(1.0f, c.modelLoudnessDb);
+      const fs::path tmpPath =
+          fs::temp_directory_path() / "miniplayer_amp_clamp_test_model.nam";
+      {
+        std::ofstream ofs(tmpPath, std::ios::binary);
+        ofs.write(json.data(), static_cast<std::streamsize>(json.size()));
+      }
+      for (int loader = 0; loader < 3; ++loader) {
+        AmpSignalChain chain(kSr, 256);
+        chain.updateParams(makeAmpOnlyParams());
+        bool ok = false;
+        if (loader == 0) {
+          ok = chain.loadAmpNamJson(json, nullptr, nullptr, c.stageDb);
+        } else if (loader == 1) {
+          ok = chain.loadAmpNamJsonBytes(
+              reinterpret_cast<const uint8_t*>(json.data()), json.size(), nullptr, nullptr,
+              c.stageDb);
+        } else {
+          ok = chain.loadAmpNamFile(tmpPath.string(), nullptr, nullptr, c.stageDb);
+        }
+        CHECK(ok);
+        const float inAmp = 0.01f;  // even +30 dB * 0.2 master = 0.063 << 0.85 soft limiter
+        const auto in = sineSegment(0, kSettleFrames + kMeasureFrames, inAmp);
+        std::vector<float> l, r;
+        renderBlocks(chain, &in, static_cast<int>(in.size()), kBlock, l, r);
+        const float pk = windowPeak(l, kSettleFrames, kMeasureFrames);
+        const float expectedPeak = inAmp * 0.2f * std::pow(10.0f, c.expectedTotalDb / 20.0f);
+        const float gotDb = 20.0f * std::log10(std::max(pk / (inAmp * 0.2f), 1e-12f));
+        CHECK_MSG(std::fabs(gotDb - c.expectedTotalDb) < 0.05f,
+                  "loader=%d stage=%+.1f loudness=%+.1f got=%+.2f dB expected=%+.2f dB (pk=%g exp=%g)",
+                  loader, c.stageDb, c.modelLoudnessDb, gotDb, c.expectedTotalDb, pk, expectedPeak);
+      }
+      std::error_code ec;
+      fs::remove(tmpPath, ec);
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1361,6 +1664,8 @@ int main(int argc, char** argv) {
           testFullDuplexPullDrainMismatchDriftAndUnderrun);
   runTest("USB Audio descriptor parser (RODE AI-1 UAC1, UAC2, malformed, URB framing)",
           testUsbAudioDescriptorsRodeAi1Uac1Uac2AndEdgeCases);
+  runTest("Amp loudness norm baked into SampleRateAdaptedNam (crossfade continuity + independent clamp)",
+          testAmpLoudnessNormCrossfadeContinuityAndClamping);
 
   std::printf("\n%d tests, %d passed, %d failed | %d checks, %d failed\n", gTests,
               gTests - gTestFailures, gTestFailures, gChecks, gFailures);

@@ -72,7 +72,8 @@ class NamModel {
 class SampleRateAdaptedNam {
  public:
   SampleRateAdaptedNam(std::unique_ptr<NamModel> model, double hostSampleRate,
-                       int maxBlockSize, float stageCompensationDb = 0.0f);
+                       int maxBlockSize, float stageCompensationDb = 0.0f,
+                       float loudnessNormDb = 0.0f);
 
   void reset();
   void process(const float* input, float* output, int numFrames);

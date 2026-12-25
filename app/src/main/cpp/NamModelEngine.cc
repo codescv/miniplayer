@@ -2479,7 +2479,8 @@ std::unique_ptr<NamModel> NamModel::loadFromFile(const std::string& filePath,
 SampleRateAdaptedNam::SampleRateAdaptedNam(std::unique_ptr<NamModel> model,
                                            double hostSampleRate,
                                            int maxBlockSize,
-                                           float stageCompensationDb)
+                                           float stageCompensationDb,
+                                           float loudnessNormDb)
     : model_(std::move(model)),
       hostSampleRate_(hostSampleRate > 1000.0 ? hostSampleRate : 48000.0),
       modelSampleRate_(model_->metadata().sampleRate > 1000.0
@@ -2487,7 +2488,14 @@ SampleRateAdaptedNam::SampleRateAdaptedNam(std::unique_ptr<NamModel> model,
                            : 48000.0),
       maxBlockSize_(std::max(64, maxBlockSize)),
       stageGainLinear_(std::pow(
-          10.0f, std::clamp(stageCompensationDb, -18.0f, 18.0f) * 0.05f)) {
+          10.0f,
+          ((std::isnan(stageCompensationDb)
+                ? 0.0f
+                : std::clamp(stageCompensationDb, -18.0f, 18.0f)) +
+           (std::isnan(loudnessNormDb)
+                ? 0.0f
+                : std::clamp(loudnessNormDb, -18.0f, 12.0f))) *
+              0.05f)) {
   needsResample_ = std::fabs(hostSampleRate_ - modelSampleRate_) > 1.0;
   ratio_ = modelSampleRate_ / hostSampleRate_;
   if (needsResample_) {

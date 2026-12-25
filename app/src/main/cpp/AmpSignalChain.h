@@ -234,9 +234,11 @@ class AmpSignalChain {
   void updateParams(const AmpChainParams& params);
 
   /// Loads and hot-swaps the Amp NAM model (call from background thread).
-  /// `stageCompensationDb` is baked atomically into the model so switching
-  /// stages within a Gear Family stays volume-matched during the 20 ms
-  /// crossfade with zero pre-load spikes.
+  /// Both `stageCompensationDb` and the model's NAM `-18 dB` loudness
+  /// normalization (`metadata.loudness`) are baked atomically into each
+  /// `SampleRateAdaptedNam` so switching amp models or Gear Family stages
+  /// stays volume-matched across the 20 ms crossfade with zero transient
+  /// spikes or dropouts.
   bool loadAmpNamFile(const std::string& path, NamMetadata* outMeta = nullptr,
                       std::string* err = nullptr,
                       float stageCompensationDb = 0.0f);
