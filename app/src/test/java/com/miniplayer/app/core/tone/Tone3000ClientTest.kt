@@ -1,6 +1,14 @@
 package com.miniplayer.app.core.tone
 
 import java.net.URI
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -200,6 +208,227 @@ class Tone3000ClientTest {
         assertEquals("Standard", models[0].sizeLabel)
         assertEquals("NAM A2", models[0].architecture)
         assertEquals("nam", models[0].fileExtension)
+    }
+
+    @Test
+    fun signOutDuringInFlightRefreshDoesNotReviveTokens() = runBlocking {
+        val secrets = InMemoryToneSecretStore().apply {
+            write("publishable_key", "t3k_pub_test")
+            write("access_token", "expired_access")
+            write("refresh_token", "old_refresh")
+            write("expires_at", "1.0")
+        }
+        val refreshEntered = CountDownLatch(1)
+        val releaseRefresh = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(2)
+        val dispatcher = executor.asCoroutineDispatcher()
+        try {
+            val client = Tone3000Client(
+                secrets = secrets,
+                ioDispatcher = dispatcher,
+                httpExecutor = { _, _, _, body, _ ->
+                    val form = body?.toString(Charsets.UTF_8).orEmpty()
+                    assertTrue(form.contains("grant_type=refresh_token"))
+                    refreshEntered.countDown()
+                    assertTrue(releaseRefresh.await(5, TimeUnit.SECONDS))
+                    200 to """{"access_token":"revived_access","refresh_token":"revived_refresh","expires_in":3600}"""
+                        .toByteArray()
+                },
+            )
+            val refreshDeferred = async(Dispatchers.Default) { client.refreshTokenIfNeeded() }
+            assertTrue(refreshEntered.await(5, TimeUnit.SECONDS))
+
+            client.signOut()
+            assertFalse(client.isSignedIn)
+            assertNull(secrets.read("access_token"))
+            releaseRefresh.countDown()
+
+            try {
+                refreshDeferred.await()
+                fail("Expected stale refresh to abort after signOut()")
+            } catch (_: CancellationException) {
+                // Expected
+            }
+
+            assertFalse(client.isSignedIn)
+            assertNull(secrets.read("access_token"))
+            assertNull(secrets.read("refresh_token"))
+            assertNull(secrets.read("expires_at"))
+        } finally {
+            dispatcher.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun reSignInDuringStaleRefreshPreservesNewTokensAndPendingPkceAcross401And200() = runBlocking {
+        for (staleStatus in listOf(401, 400, 200)) {
+            val secrets = InMemoryToneSecretStore().apply {
+                write("publishable_key", "t3k_pub_test")
+                write("access_token", "old_access_$staleStatus")
+                write("refresh_token", "old_refresh_$staleStatus")
+                write("expires_at", "1.0")
+            }
+            val refreshEntered = CountDownLatch(1)
+            val releaseRefresh = CountDownLatch(1)
+            val executor = Executors.newFixedThreadPool(2)
+            val dispatcher = executor.asCoroutineDispatcher()
+            try {
+                val client = Tone3000Client(
+                    secrets = secrets,
+                    ioDispatcher = dispatcher,
+                    httpExecutor = { _, _, _, body, _ ->
+                        val form = body?.toString(Charsets.UTF_8).orEmpty()
+                        when {
+                            form.contains("grant_type=refresh_token") -> {
+                                refreshEntered.countDown()
+                                assertTrue(releaseRefresh.await(5, TimeUnit.SECONDS))
+                                if (staleStatus == 200) {
+                                    200 to """{"access_token":"stale_access","refresh_token":"stale_refresh","expires_in":3600}"""
+                                        .toByteArray()
+                                } else {
+                                    staleStatus to """{"error":"invalid_grant"}""".toByteArray()
+                                }
+                            }
+                            form.contains("grant_type=authorization_code") -> {
+                                200 to """{"access_token":"new_access_$staleStatus","refresh_token":"new_refresh_$staleStatus","expires_in":3600}"""
+                                    .toByteArray()
+                            }
+                            else -> fail("Unexpected token body: $form") as Nothing
+                        }
+                    },
+                )
+
+                val staleRefresh = async(Dispatchers.Default) { client.refreshTokenIfNeeded() }
+                assertTrue(refreshEntered.await(5, TimeUnit.SECONDS))
+
+                val pkce = Tone3000PKCEPair.generate()
+                client.savePendingPkce(pkce)
+                client.exchangeCodeForToken(code = "fresh_code_$staleStatus", pkce = pkce)
+                assertEquals("new_access_$staleStatus", secrets.read("access_token"))
+
+                // Release stale refresh (401/400/200) -> must NOT wipe new tokens or pending PKCE.
+                releaseRefresh.countDown()
+                try {
+                    staleRefresh.await()
+                    fail("Stale refresh ($staleStatus) must not succeed after re-sign-in")
+                } catch (_: CancellationException) {
+                    // Expected
+                }
+
+                assertTrue(client.isSignedIn)
+                assertEquals("new_access_$staleStatus", secrets.read("access_token"))
+                assertEquals("new_refresh_$staleStatus", secrets.read("refresh_token"))
+                assertEquals(pkce, client.loadPendingPkce())
+            } finally {
+                dispatcher.close()
+                executor.shutdownNow()
+            }
+        }
+    }
+
+    @Test
+    fun refreshAutoSignOutOn401PreservesPendingBrowserPkceForReSignIn() = runBlocking {
+        val secrets = InMemoryToneSecretStore().apply {
+            write("publishable_key", "t3k_pub_test")
+            write("access_token", "expired_access")
+            write("refresh_token", "revoked_refresh")
+            write("expires_at", "1.0")
+        }
+        val pkce = Tone3000PKCEPair.generate()
+        val client = Tone3000Client(
+            secrets = secrets,
+            httpExecutor = { _, _, _, _, _ ->
+                401 to """{"error":"invalid_grant"}""".toByteArray()
+            },
+        )
+        client.savePendingPkce(pkce)
+
+        try {
+            client.refreshTokenIfNeeded()
+            fail("Expected NotAuthenticated on 401 refresh")
+        } catch (_: Tone3000Exception.NotAuthenticated) {
+            // Expected
+        }
+
+        assertFalse(client.isSignedIn)
+        assertNull(secrets.read("access_token"))
+        assertNull(secrets.read("refresh_token"))
+        assertEquals("401 refresh auto-sign-out must preserve active browser PKCE", pkce, client.loadPendingPkce())
+    }
+
+    @Test
+    fun signOutMidExchangeAbortsWithoutWritingTokensAndFailedExchangeKeepsSession() = runBlocking {
+        val secrets = InMemoryToneSecretStore().apply {
+            write("publishable_key", "t3k_pub_test")
+        }
+        val exchangeEntered = CountDownLatch(1)
+        val releaseExchange = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(2)
+        val dispatcher = executor.asCoroutineDispatcher()
+        try {
+            val client = Tone3000Client(
+                secrets = secrets,
+                ioDispatcher = dispatcher,
+                httpExecutor = { _, _, _, body, _ ->
+                    val form = body?.toString(Charsets.UTF_8).orEmpty()
+                    assertTrue(form.contains("grant_type=authorization_code"))
+                    exchangeEntered.countDown()
+                    assertTrue(releaseExchange.await(5, TimeUnit.SECONDS))
+                    200 to """{"access_token":"ghost_access","refresh_token":"ghost_refresh","expires_in":3600}"""
+                        .toByteArray()
+                },
+            )
+            val pkce = Tone3000PKCEPair.generate()
+            val exchangeDeferred = async(Dispatchers.Default) {
+                client.exchangeCodeForToken(code = "mid_signout", pkce = pkce)
+            }
+            assertTrue(exchangeEntered.await(5, TimeUnit.SECONDS))
+
+            client.signOut()
+            releaseExchange.countDown()
+
+            try {
+                exchangeDeferred.await()
+                fail("Expected CancellationException when signOut() ran mid-exchange")
+            } catch (_: CancellationException) {
+                // Expected
+            }
+
+            assertFalse(client.isSignedIn)
+            assertNull(secrets.read("access_token"))
+            assertNull(secrets.read("refresh_token"))
+
+            // Failed exchange while already signed in must not disturb active session/refresh.
+            secrets.write("access_token", "active_expired")
+            secrets.write("refresh_token", "active_refresh")
+            secrets.write("expires_at", "1.0")
+            val activeClient = Tone3000Client(
+                secrets = secrets,
+                ioDispatcher = dispatcher,
+                httpExecutor = { _, _, _, body, _ ->
+                    val form = body?.toString(Charsets.UTF_8).orEmpty()
+                    if (form.contains("grant_type=authorization_code")) {
+                        500 to "server error".toByteArray()
+                    } else {
+                        200 to """{"access_token":"refreshed_ok","refresh_token":"active_refresh_2","expires_in":3600}"""
+                            .toByteArray()
+                    }
+                },
+            )
+            try {
+                activeClient.exchangeCodeForToken(code = "bad_code", pkce = pkce)
+                fail("Expected HttpError(500)")
+            } catch (e: Tone3000Exception.HttpError) {
+                assertEquals(500, e.code)
+            }
+            val refreshed = activeClient.refreshTokenIfNeeded()
+            assertEquals("refreshed_ok", refreshed)
+            assertEquals("refreshed_ok", secrets.read("access_token"))
+        } finally {
+            dispatcher.close()
+            executor.shutdownNow()
+        }
     }
 
     private fun parseQuery(uri: URI): Map<String, String> =

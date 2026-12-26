@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -165,6 +166,9 @@ class GuitarRigController(
     @Volatile private var directUsbPermissionRequestedForDeviceId: Int = -1
     @Volatile private var directUsbFallbackSuppressedIdentity: String? = null
     private val streamOpGen = AtomicLong(0L)
+    private val tone3000CatalogGen = AtomicLong(0L)
+    private val tone3000AuthGen = AtomicLong(0L)
+    private var activeOAuthCallbackJob: Job? = null
     @Volatile private var streamRebuildPending: Boolean = false
     private var consecutiveHalClipPolls: Int = 0
     private var halAutoFallbackTriggered: Boolean = false
@@ -2687,13 +2691,30 @@ class GuitarRigController(
     }
 
     fun signOutTone3000() {
+        tone3000CatalogGen.incrementAndGet()
+        tone3000AuthGen.incrementAndGet()
+        activeOAuthCallbackJob?.cancel()
+        activeOAuthCallbackJob = null
         tone3000.signOut()
         _uiState.update {
             it.copy(
                 tone3000SignedIn = false,
+                tone3000Loading = false,
                 tone3000Results = emptyList(),
                 tone3000Error = null,
             )
+        }
+    }
+
+    private fun syncTone3000SignedInState() {
+        val signedIn = tone3000.isSignedIn
+        if (_uiState.value.tone3000SignedIn != signedIn) {
+            _uiState.update {
+                it.copy(
+                    tone3000SignedIn = signedIn,
+                    tone3000Results = if (signedIn) it.tone3000Results else emptyList(),
+                )
+            }
         }
     }
 
@@ -2730,11 +2751,15 @@ class GuitarRigController(
             _uiState.update { it.copy(tone3000Error = "No pending OAuth session — please try signing in again.") }
             return
         }
-        scope.launch {
+        val authGen = tone3000AuthGen.get()
+        activeOAuthCallbackJob?.cancel()
+        activeOAuthCallbackJob = scope.launch {
             try {
                 val parsed = Tone3000Client.parseCallbackUrl(URI(uriString), expectedState = pending.state)
+                if (tone3000AuthGen.get() != authGen) return@launch
                 _uiState.update { it.copy(tone3000Loading = true, tone3000Error = null) }
                 tone3000.exchangeCodeForToken(parsed.code, pending)
+                if (tone3000AuthGen.get() != authGen) return@launch
                 tone3000.clearPendingPkce()
                 if (parsed.selectedToneId != null) {
                     tone3000.pendingWebSelectedToneId = parsed.selectedToneId
@@ -2746,10 +2771,30 @@ class GuitarRigController(
                         pendingWebSelectedToneId = parsed.selectedToneId ?: it.pendingWebSelectedToneId,
                     )
                 }
+            } catch (e: CancellationException) {
+                if (tone3000AuthGen.get() == authGen) {
+                    val signedIn = tone3000.isSignedIn
+                    _uiState.update {
+                        it.copy(
+                            tone3000SignedIn = signedIn,
+                            tone3000Results = if (signedIn) it.tone3000Results else emptyList(),
+                            tone3000Loading = false,
+                        )
+                    }
+                }
+                throw e
             } catch (t: Throwable) {
-                tone3000.clearPendingPkce()
-                _uiState.update {
-                    it.copy(tone3000Loading = false, tone3000Error = t.message)
+                if (tone3000AuthGen.get() == authGen) {
+                    tone3000.clearPendingPkce()
+                    val signedIn = tone3000.isSignedIn
+                    _uiState.update {
+                        it.copy(
+                            tone3000SignedIn = signedIn,
+                            tone3000Results = if (signedIn) it.tone3000Results else emptyList(),
+                            tone3000Loading = false,
+                            tone3000Error = t.message,
+                        )
+                    }
                 }
             }
         }
@@ -2767,27 +2812,70 @@ class GuitarRigController(
         query: String,
         gear: Tone3000GearFilter,
     ) {
+        val gen = tone3000CatalogGen.incrementAndGet()
         _uiState.update { it.copy(tone3000Error = null, tone3000Loading = true) }
         try {
             val results = tone3000.fetchTones(feed = feed, query = query, gear = gear)
-            _uiState.update { it.copy(tone3000Results = results, tone3000Loading = false) }
+            if (tone3000CatalogGen.get() != gen) return
+            val signedIn = tone3000.isSignedIn
+            _uiState.update {
+                it.copy(
+                    tone3000SignedIn = signedIn,
+                    tone3000Results = if (signedIn) results else emptyList(),
+                    tone3000Loading = false,
+                )
+            }
+        } catch (e: CancellationException) {
+            if (tone3000CatalogGen.get() == gen) {
+                val signedIn = tone3000.isSignedIn
+                _uiState.update {
+                    it.copy(
+                        tone3000SignedIn = signedIn,
+                        tone3000Results = if (signedIn) it.tone3000Results else emptyList(),
+                        tone3000Loading = false,
+                    )
+                }
+            }
+            throw e
         } catch (t: Throwable) {
-            _uiState.update { it.copy(tone3000Error = t.message, tone3000Loading = false) }
+            if (tone3000CatalogGen.get() != gen) return
+            val signedIn = tone3000.isSignedIn
+            _uiState.update {
+                it.copy(
+                    tone3000SignedIn = signedIn,
+                    tone3000Results = if (signedIn) it.tone3000Results else emptyList(),
+                    tone3000Error = t.message,
+                    tone3000Loading = false,
+                )
+            }
         }
     }
 
-    suspend fun fetchTone3000Models(toneId: String): List<Tone3000ModelVariant> =
-        tone3000.fetchModels(toneId)
+    suspend fun fetchTone3000Models(toneId: String): List<Tone3000ModelVariant> = try {
+        tone3000.fetchModels(toneId).also { syncTone3000SignedInState() }
+    } catch (t: Throwable) {
+        syncTone3000SignedInState()
+        throw t
+    }
 
-    suspend fun fetchTone3000Detail(toneId: String): Tone3000ToneSummary =
-        tone3000.fetchToneDetail(toneId)
+    suspend fun fetchTone3000Detail(toneId: String): Tone3000ToneSummary = try {
+        tone3000.fetchToneDetail(toneId).also { syncTone3000SignedInState() }
+    } catch (t: Throwable) {
+        syncTone3000SignedInState()
+        throw t
+    }
 
     suspend fun downloadAndApplyTone3000Variant(
         tone: Tone3000ToneSummary,
         variant: Tone3000ModelVariant,
         preferredSlot: ToneAssetKind? = null,
     ): ToneAssetDescriptor {
-        val data = tone3000.downloadModelData(variant)
+        val data = try {
+            tone3000.downloadModelData(variant).also { syncTone3000SignedInState() }
+        } catch (t: Throwable) {
+            syncTone3000SignedInState()
+            throw t
+        }
         val kind = resolveDownloadedKind(tone, variant, data, preferredSlot)
         val stageLabel = deriveStageLabel(tone.title, variant)
         val displayTitle = if (variant.name.equals(tone.title, ignoreCase = true)) {
@@ -2842,7 +2930,12 @@ class GuitarRigController(
         val downloaded = ArrayList<Pair<Tone3000ModelVariant, ByteArray>>(total)
         for ((idx, variant) in chosen.withIndex()) {
             onProgress(idx + 1, total)
-            val data = tone3000.downloadModelData(variant)
+            val data = try {
+                tone3000.downloadModelData(variant).also { syncTone3000SignedInState() }
+            } catch (t: Throwable) {
+                syncTone3000SignedInState()
+                throw t
+            }
             downloaded.add(variant to data)
         }
 

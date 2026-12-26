@@ -7,9 +7,13 @@ import com.miniplayer.app.core.model.PracticeState
 import com.miniplayer.app.player.PlaybackSnapshot
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -816,6 +820,113 @@ class GuitarRigControllerTest {
             assertEquals(1, notices.count { it is ToneNotice.DirectUsbFallback })
         } finally {
             collectJob.cancel()
+        }
+    }
+
+    @Test
+    fun tone3000CatalogSignOutFenceAndAutoSignOutSyncWork() = runBlocking {
+        val secrets = InMemoryToneSecretStore().apply {
+            write("publishable_key", "t3k_pub_test")
+            write("access_token", "valid_tok")
+            write("expires_at", (System.currentTimeMillis() / 1000.0 + 3600.0).toString())
+        }
+        val fetchEntered = CountDownLatch(1)
+        val releaseFetch = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(2)
+        val ioDisp = executor.asCoroutineDispatcher()
+        try {
+            val stubClient = Tone3000Client(
+                secrets = secrets,
+                ioDispatcher = ioDisp,
+                httpExecutor = { _, _, _, _, _ ->
+                    fetchEntered.countDown()
+                    assertTrue(releaseFetch.await(5, TimeUnit.SECONDS))
+                    200 to """{"data":[{"id":101,"title":"Stale Amp","gear":"amp","user":{"username":"alice"}}]}"""
+                        .toByteArray()
+                },
+            )
+            val rig = GuitarRigController(
+                context = null,
+                store = store,
+                tone3000 = stubClient,
+                ampEngine = fakeEngine,
+                routeMonitor = fakeRoute,
+                scope = scope,
+                assetByteLoader = { null },
+                fgsController = fakeFgs,
+                ioDispatcher = Dispatchers.Unconfined,
+                audioControlDispatcher = Dispatchers.Unconfined,
+                routeDebounceMs = 0L,
+                meterPollIntervalMs = 60_000L,
+                inputEffectGuard = fakeEffectGuard,
+                directUsbPort = fakeDirectUsb,
+            )
+            assertTrue(rig.uiState.value.tone3000SignedIn)
+
+            val catalogJob = launch(Dispatchers.Default) {
+                rig.fetchTone3000Catalog(
+                    feed = Tone3000Feed.TRENDING,
+                    query = "",
+                    gear = Tone3000GearFilter.ALL,
+                )
+            }
+            assertTrue(fetchEntered.await(5, TimeUnit.SECONDS))
+
+            rig.signOutTone3000()
+            assertFalse(rig.uiState.value.tone3000SignedIn)
+            assertTrue(rig.uiState.value.tone3000Results.isEmpty())
+            assertNull(rig.uiState.value.tone3000Error)
+
+            releaseFetch.countDown()
+            catalogJob.join()
+
+            // Stale catalog response must not repopulate results or error after sign-out.
+            assertFalse(rig.uiState.value.tone3000SignedIn)
+            assertTrue(rig.uiState.value.tone3000Results.isEmpty())
+            assertNull(rig.uiState.value.tone3000Error)
+            assertFalse(rig.uiState.value.tone3000Loading)
+
+            // Now verify 401 refresh auto-sign-out syncs tone3000SignedIn -> false in uiState.
+            secrets.write("access_token", "expired_tok")
+            secrets.write("refresh_token", "revoked_refresh")
+            secrets.write("expires_at", "1.0")
+            val failingClient = Tone3000Client(
+                secrets = secrets,
+                ioDispatcher = ioDisp,
+                httpExecutor = { _, _, _, _, _ ->
+                    401 to """{"error":"invalid_grant"}""".toByteArray()
+                },
+            )
+            val rig2 = GuitarRigController(
+                context = null,
+                store = store,
+                tone3000 = failingClient,
+                ampEngine = fakeEngine,
+                routeMonitor = fakeRoute,
+                scope = scope,
+                assetByteLoader = { null },
+                fgsController = fakeFgs,
+                ioDispatcher = Dispatchers.Unconfined,
+                audioControlDispatcher = Dispatchers.Unconfined,
+                routeDebounceMs = 0L,
+                meterPollIntervalMs = 60_000L,
+                inputEffectGuard = fakeEffectGuard,
+                directUsbPort = fakeDirectUsb,
+            )
+            assertTrue(rig2.uiState.value.tone3000SignedIn)
+
+            rig2.fetchTone3000Catalog(
+                feed = Tone3000Feed.TRENDING,
+                query = "",
+                gear = Tone3000GearFilter.ALL,
+            )
+            assertFalse(rig2.uiState.value.tone3000SignedIn)
+            assertFalse(failingClient.isSignedIn)
+            assertTrue(rig2.uiState.value.tone3000Results.isEmpty())
+            assertNotNull(rig2.uiState.value.tone3000Error)
+        } finally {
+            ioDisp.close()
+            executor.shutdownNow()
         }
     }
 

@@ -9,9 +9,13 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -134,6 +138,14 @@ sealed class Tone3000Exception(message: String) : Exception(message) {
         Tone3000Exception("Unexpected TONE3000 response: $detail")
 }
 
+internal typealias Tone3000HttpExecutor = (
+    url: URI,
+    method: String,
+    headers: Map<String, String>,
+    body: ByteArray?,
+    maxBytes: Int,
+) -> Pair<Int, ByteArray>
+
 /**
  * Pure-JVM TONE3000 REST API v1 + OAuth 2.0 PKCE (S256) client.
  *
@@ -143,13 +155,50 @@ sealed class Tone3000Exception(message: String) : Exception(message) {
  *   `*.tone3000.com`.
  * - Enforces 64 MB ceiling on model downloads and 8 MB ceiling on hardware photo downloads.
  */
-class Tone3000Client(
+class Tone3000Client internal constructor(
     private val secrets: ToneSecretStore = InMemoryToneSecretStore(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val userAgent: String = "MiniPlayer-Android/1.4.6",
+    private val httpExecutor: Tone3000HttpExecutor? = null,
 ) {
+    constructor(
+        secrets: ToneSecretStore = InMemoryToneSecretStore(),
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        userAgent: String = "MiniPlayer-Android/1.4.6",
+    ) : this(
+        secrets = secrets,
+        ioDispatcher = ioDispatcher,
+        userAgent = userAgent,
+        httpExecutor = null,
+    )
+
+    private data class ParsedTokenPayload(
+        val accessToken: String,
+        val refreshToken: String?,
+        val expiresAtSec: Double?,
+    )
+
+    private class InFlightRefresh(
+        val generation: Long,
+        val deferred: CompletableDeferred<String>,
+        @Volatile var job: Job? = null,
+    )
+
+    private sealed class RefreshPlan {
+        data class UseToken(val token: String) : RefreshPlan()
+        data class AwaitExisting(val deferred: CompletableDeferred<String>) : RefreshPlan()
+        data class ExecuteNew(
+            val entry: InFlightRefresh,
+            val startedGen: Long,
+            val clientId: String,
+            val refreshToken: String,
+        ) : RefreshPlan()
+    }
+
     private val refreshLock = Any()
-    private var inFlightRefresh: CompletableDeferred<String>? = null
+    private var authGeneration: Long = 0L
+    private var signOutGeneration: Long = 0L
+    private var inFlightRefresh: InFlightRefresh? = null
 
     // MARK: - Stored Credentials & Process-Death-Safe OAuth State
 
@@ -165,7 +214,7 @@ class Tone3000Client(
         }
 
     val isSignedIn: Boolean
-        get() = !secrets.read(KEY_ACCESS_TOKEN).isNullOrEmpty()
+        get() = synchronized(refreshLock) { !secrets.read(KEY_ACCESS_TOKEN).isNullOrEmpty() }
 
     var pendingWebSelectedToneId: String?
         get() = secrets.read(KEY_PENDING_WEB_TONE_ID).nonBlankOrNull()
@@ -179,29 +228,51 @@ class Tone3000Client(
         }
 
     fun savePendingPkce(pair: Tone3000PKCEPair) {
-        secrets.write(KEY_PKCE_VERIFIER, pair.verifier)
-        secrets.write(KEY_PKCE_CHALLENGE, pair.challenge)
-        secrets.write(KEY_PKCE_STATE, pair.state)
+        synchronized(refreshLock) {
+            secrets.write(KEY_PKCE_VERIFIER, pair.verifier)
+            secrets.write(KEY_PKCE_CHALLENGE, pair.challenge)
+            secrets.write(KEY_PKCE_STATE, pair.state)
+        }
     }
 
-    fun loadPendingPkce(): Tone3000PKCEPair? {
-        val v = secrets.read(KEY_PKCE_VERIFIER).nonBlankOrNull() ?: return null
+    fun loadPendingPkce(): Tone3000PKCEPair? = synchronized(refreshLock) {
+        val v = secrets.read(KEY_PKCE_VERIFIER).nonBlankOrNull() ?: return@synchronized null
         val c = secrets.read(KEY_PKCE_CHALLENGE).nonBlankOrNull() ?: Tone3000PKCEPair.sha256Base64Url(v)
-        val s = secrets.read(KEY_PKCE_STATE).nonBlankOrNull() ?: return null
-        return Tone3000PKCEPair(verifier = v, challenge = c, state = s)
+        val s = secrets.read(KEY_PKCE_STATE).nonBlankOrNull() ?: return@synchronized null
+        Tone3000PKCEPair(verifier = v, challenge = c, state = s)
     }
 
     fun clearPendingPkce() {
-        secrets.delete(KEY_PKCE_VERIFIER)
-        secrets.delete(KEY_PKCE_CHALLENGE)
-        secrets.delete(KEY_PKCE_STATE)
+        synchronized(refreshLock) {
+            clearPendingPkceLocked()
+        }
     }
 
     fun signOut() {
+        val stale = synchronized(refreshLock) {
+            authGeneration += 1L
+            signOutGeneration += 1L
+            val active = inFlightRefresh
+            inFlightRefresh = null
+            deleteAuthTokensLocked()
+            clearPendingPkceLocked()
+            active
+        }
+        val cause = CancellationException("Signed out")
+        stale?.deferred?.cancel(cause)
+        stale?.job?.cancel(cause)
+    }
+
+    private fun deleteAuthTokensLocked() {
         secrets.delete(KEY_ACCESS_TOKEN)
         secrets.delete(KEY_REFRESH_TOKEN)
         secrets.delete(KEY_EXPIRES_AT)
-        clearPendingPkce()
+    }
+
+    private fun clearPendingPkceLocked() {
+        secrets.delete(KEY_PKCE_VERIFIER)
+        secrets.delete(KEY_PKCE_CHALLENGE)
+        secrets.delete(KEY_PKCE_STATE)
     }
 
     // MARK: - OAuth 2.0 PKCE URLs & Exchange
@@ -231,8 +302,11 @@ class Tone3000Client(
     }
 
     suspend fun exchangeCodeForToken(code: String, pkce: Tone3000PKCEPair) = withContext(ioDispatcher) {
-        val clientId = publishableKey
-        if (clientId.isEmpty()) throw Tone3000Exception.MissingPublishableKey()
+        val (clientId, startSignOutGen) = synchronized(refreshLock) {
+            val id = secrets.read(KEY_PUBLISHABLE).orEmpty()
+            if (id.isEmpty()) throw Tone3000Exception.MissingPublishableKey()
+            id to signOutGeneration
+        }
 
         val body = formUrlEncoded(
             listOf(
@@ -243,7 +317,7 @@ class Tone3000Client(
                 "code_verifier" to pkce.verifier,
             ),
         )
-        val (status, respBytes) = executeHttp(
+        val (status, respBytes) = performHttp(
             url = URI("$BASE_URL/api/v1/oauth/token"),
             method = "POST",
             headers = mapOf(
@@ -256,76 +330,139 @@ class Tone3000Client(
         if (status !in 200..299) {
             throw Tone3000Exception.HttpError(status, respBytes.toString(Charsets.UTF_8))
         }
-        storeTokenPayload(respBytes)
+        val parsed = parseTokenPayload(respBytes)
+        val stale = synchronized(refreshLock) {
+            if (signOutGeneration != startSignOutGen) {
+                throw CancellationException("Signed out during token exchange")
+            }
+            authGeneration += 1L
+            val active = inFlightRefresh
+            inFlightRefresh = null
+            writeTokenPayloadLocked(parsed, replaceExisting = true)
+            active
+        }
+        val cause = CancellationException("Superseded by new sign-in")
+        stale?.deferred?.cancel(cause)
+        stale?.job?.cancel(cause)
     }
 
     suspend fun refreshTokenIfNeeded(): String {
-        val token = secrets.read(KEY_ACCESS_TOKEN).nonBlankOrNull()
-            ?: throw Tone3000Exception.NotAuthenticated()
-        val expSec = secrets.read(KEY_EXPIRES_AT)?.toDoubleOrNull()
-        val nowSec = System.currentTimeMillis() / 1000.0
-        if (expSec != null && nowSec < expSec - 60.0) {
-            return token
-        }
-        val refresh = secrets.read(KEY_REFRESH_TOKEN).nonBlankOrNull() ?: return token
-        val clientId = publishableKey
-        if (clientId.isEmpty()) return token
+        // Read credentials, capture generation, and coalesce concurrent refreshes atomically.
+        val plan = synchronized(refreshLock) {
+            val token = secrets.read(KEY_ACCESS_TOKEN).nonBlankOrNull()
+                ?: throw Tone3000Exception.NotAuthenticated()
+            val expSec = secrets.read(KEY_EXPIRES_AT)?.toDoubleOrNull()
+            val nowSec = System.currentTimeMillis() / 1000.0
+            if (expSec != null && nowSec < expSec - 60.0) {
+                return@synchronized RefreshPlan.UseToken(token)
+            }
+            val refresh = secrets.read(KEY_REFRESH_TOKEN).nonBlankOrNull()
+                ?: return@synchronized RefreshPlan.UseToken(token)
+            val clientId = secrets.read(KEY_PUBLISHABLE).orEmpty()
+            if (clientId.isEmpty()) return@synchronized RefreshPlan.UseToken(token)
 
-        // Coalesce concurrent refresh requests to protect rotating refresh tokens.
-        val (deferred, isOwner) = synchronized(refreshLock) {
             val existing = inFlightRefresh
-            if (existing != null) {
-                existing to false
+            if (existing != null && existing.generation == authGeneration) {
+                RefreshPlan.AwaitExisting(existing.deferred)
             } else {
-                val created = CompletableDeferred<String>()
+                val startedGen = authGeneration
+                val created = InFlightRefresh(
+                    generation = startedGen,
+                    deferred = CompletableDeferred(),
+                )
                 inFlightRefresh = created
-                created to true
+                RefreshPlan.ExecuteNew(
+                    entry = created,
+                    startedGen = startedGen,
+                    clientId = clientId,
+                    refreshToken = refresh,
+                )
             }
-        }
-        if (!isOwner) {
-            return deferred.await()
         }
 
-        return try {
-            val fresh = withContext(ioDispatcher) {
-                val body = formUrlEncoded(
-                    listOf(
-                        "grant_type" to "refresh_token",
-                        "client_id" to clientId,
-                        "refresh_token" to refresh,
-                    ),
-                )
-                val (status, respBytes) = executeHttp(
-                    url = URI("$BASE_URL/api/v1/oauth/token"),
-                    method = "POST",
-                    headers = mapOf(
-                        "Content-Type" to "application/x-www-form-urlencoded",
-                        "User-Agent" to userAgent,
-                    ),
-                    body = body,
-                    maxBytes = MAX_JSON_BYTES,
-                )
-                when {
-                    status in 200..299 -> {
-                        storeTokenPayload(respBytes)
-                        secrets.read(KEY_ACCESS_TOKEN).nonBlankOrNull()
-                            ?: throw Tone3000Exception.NotAuthenticated()
+        return when (plan) {
+            is RefreshPlan.UseToken -> plan.token
+            is RefreshPlan.AwaitExisting -> plan.deferred.await()
+            is RefreshPlan.ExecuteNew -> {
+                val entry = plan.entry
+                try {
+                    val fresh = coroutineScope {
+                        val job = async(ioDispatcher) {
+                            val body = formUrlEncoded(
+                                listOf(
+                                    "grant_type" to "refresh_token",
+                                    "client_id" to plan.clientId,
+                                    "refresh_token" to plan.refreshToken,
+                                ),
+                            )
+                            val (status, respBytes) = performHttp(
+                                url = URI("$BASE_URL/api/v1/oauth/token"),
+                                method = "POST",
+                                headers = mapOf(
+                                    "Content-Type" to "application/x-www-form-urlencoded",
+                                    "User-Agent" to userAgent,
+                                ),
+                                body = body,
+                                maxBytes = MAX_JSON_BYTES,
+                            )
+                            when {
+                                status in 200..299 -> {
+                                    val parsed = parseTokenPayload(respBytes)
+                                    synchronized(refreshLock) {
+                                        if (authGeneration != plan.startedGen) {
+                                            throw CancellationException("Auth session changed during token refresh")
+                                        }
+                                        writeTokenPayloadLocked(parsed, replaceExisting = false)
+                                        parsed.accessToken
+                                    }
+                                }
+                                status == 400 || status == 401 -> {
+                                    val clearedCurrentSession = synchronized(refreshLock) {
+                                        if (authGeneration != plan.startedGen) {
+                                            false
+                                        } else {
+                                            authGeneration += 1L
+                                            if (inFlightRefresh === entry) inFlightRefresh = null
+                                            // Clear only auth tokens; preserve pending browser OAuth PKCE.
+                                            deleteAuthTokensLocked()
+                                            true
+                                        }
+                                    }
+                                    if (clearedCurrentSession) {
+                                        throw Tone3000Exception.NotAuthenticated()
+                                    } else {
+                                        throw CancellationException("Auth session changed during token refresh")
+                                    }
+                                }
+                                else -> throw Tone3000Exception.HttpError(
+                                    status,
+                                    respBytes.toString(Charsets.UTF_8),
+                                )
+                            }
+                        }
+                        val stillActive = synchronized(refreshLock) {
+                            if (inFlightRefresh === entry) {
+                                entry.job = job
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (!stillActive) {
+                            job.cancel(CancellationException("Auth session changed"))
+                        }
+                        job.await()
                     }
-                    status == 400 || status == 401 -> {
-                        signOut()
-                        throw Tone3000Exception.NotAuthenticated()
+                    entry.deferred.complete(fresh)
+                    fresh
+                } catch (t: Throwable) {
+                    entry.deferred.completeExceptionally(t)
+                    throw t
+                } finally {
+                    synchronized(refreshLock) {
+                        if (inFlightRefresh === entry) inFlightRefresh = null
                     }
-                    else -> throw Tone3000Exception.HttpError(status, respBytes.toString(Charsets.UTF_8))
                 }
-            }
-            deferred.complete(fresh)
-            fresh
-        } catch (t: Throwable) {
-            deferred.completeExceptionally(t)
-            throw t
-        } finally {
-            synchronized(refreshLock) {
-                if (inFlightRefresh === deferred) inFlightRefresh = null
             }
         }
     }
@@ -340,7 +477,7 @@ class Tone3000Client(
     ): List<Tone3000ToneSummary> = withContext(ioDispatcher) {
         val token = refreshTokenIfNeeded()
         val uri = buildTonesRequestUrl(feed = feed, query = query, gear = gear, page = page)
-        val (status, bytes) = executeHttp(
+        val (status, bytes) = performHttp(
             url = uri,
             method = "GET",
             headers = mapOf(
@@ -361,7 +498,7 @@ class Tone3000Client(
         }
         val token = refreshTokenIfNeeded()
         val uri = URI("$BASE_URL/api/v1/tones/$id")
-        val (status, bytes) = executeHttp(
+        val (status, bytes) = performHttp(
             url = uri,
             method = "GET",
             headers = mapOf(
@@ -385,7 +522,7 @@ class Tone3000Client(
         }
         val token = refreshTokenIfNeeded()
         val uri = URI("$BASE_URL/api/v1/models?tone_id=${percentEncodeRfc3986(toneId)}")
-        val (status, bytes) = executeHttp(
+        val (status, bytes) = performHttp(
             url = uri,
             method = "GET",
             headers = mapOf(
@@ -413,7 +550,7 @@ class Tone3000Client(
                 headers["Authorization"] = "Bearer $token"
             }
         }
-        val (status, bytes) = executeHttp(
+        val (status, bytes) = performHttp(
             url = uri,
             method = "GET",
             headers = headers,
@@ -431,7 +568,7 @@ class Tone3000Client(
         if (!isAllowedHttpsUri(uri)) {
             throw Tone3000Exception.InvalidCallback("Image URL must use HTTPS")
         }
-        val (status, bytes) = executeHttp(
+        val (status, bytes) = performHttp(
             url = uri,
             method = "GET",
             headers = mapOf("User-Agent" to userAgent),
@@ -444,6 +581,15 @@ class Tone3000Client(
     }
 
     // MARK: - HTTPS-Only Redirect-Safe HTTP Executor
+
+    private fun performHttp(
+        url: URI,
+        method: String,
+        headers: Map<String, String>,
+        body: ByteArray? = null,
+        maxBytes: Int,
+    ): Pair<Int, ByteArray> = httpExecutor?.invoke(url, method, headers, body, maxBytes)
+        ?: executeHttp(url, method, headers, body, maxBytes)
 
     private fun executeHttp(
         url: URI,
@@ -531,19 +677,36 @@ class Tone3000Client(
         throw Tone3000Exception.HttpError(0, "Too many redirects")
     }
 
-    private fun storeTokenPayload(data: ByteArray) {
+    private fun parseTokenPayload(data: ByteArray): ParsedTokenPayload {
         val obj = parseJsonObject(data)
             ?: throw Tone3000Exception.DecodingError("Token payload is not a JSON object")
         val access = (obj["access_token"] as? JsonPrimitive)?.contentOrNull.nonBlankOrNull()
             ?: throw Tone3000Exception.DecodingError("Token payload missing access_token")
-        secrets.write(KEY_ACCESS_TOKEN, access)
-        (obj["refresh_token"] as? JsonPrimitive)?.contentOrNull.nonBlankOrNull()?.let { refresh ->
-            secrets.write(KEY_REFRESH_TOKEN, refresh)
-        }
+        val refresh = (obj["refresh_token"] as? JsonPrimitive)?.contentOrNull.nonBlankOrNull()
         val expiresIn = (obj["expires_in"] as? JsonPrimitive)?.doubleOrNull
-        if (expiresIn != null && expiresIn.isFinite() && expiresIn > 0.0) {
-            val expSec = System.currentTimeMillis() / 1000.0 + expiresIn
-            secrets.write(KEY_EXPIRES_AT, expSec.toString())
+        val expSec = if (expiresIn != null && expiresIn.isFinite() && expiresIn > 0.0) {
+            System.currentTimeMillis() / 1000.0 + expiresIn
+        } else {
+            null
+        }
+        return ParsedTokenPayload(
+            accessToken = access,
+            refreshToken = refresh,
+            expiresAtSec = expSec,
+        )
+    }
+
+    private fun writeTokenPayloadLocked(payload: ParsedTokenPayload, replaceExisting: Boolean) {
+        secrets.write(KEY_ACCESS_TOKEN, payload.accessToken)
+        if (payload.refreshToken != null) {
+            secrets.write(KEY_REFRESH_TOKEN, payload.refreshToken)
+        } else if (replaceExisting) {
+            secrets.delete(KEY_REFRESH_TOKEN)
+        }
+        if (payload.expiresAtSec != null) {
+            secrets.write(KEY_EXPIRES_AT, payload.expiresAtSec.toString())
+        } else if (replaceExisting) {
+            secrets.delete(KEY_EXPIRES_AT)
         }
     }
 

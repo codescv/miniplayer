@@ -182,6 +182,11 @@ fun Tone3000BrowserSheet(
     LaunchedEffect(state.tone3000SignedIn) {
         if (state.tone3000SignedIn && state.tone3000Results.isEmpty()) {
             reloadFeed()
+        } else if (!state.tone3000SignedIn) {
+            feedJob?.cancel()
+            feedJob = null
+            selectedWebTone = null
+            expandedToneId = null
         }
     }
 
@@ -378,7 +383,17 @@ fun Tone3000BrowserSheet(
                                         modifier = Modifier.weight(1f),
                                     )
                                     if (state.tone3000SignedIn) {
-                                        TextButton(onClick = { controller.signOutTone3000() }) {
+                                        TextButton(
+                                            onClick = {
+                                                feedJob?.cancel()
+                                                feedJob = null
+                                                selectedWebTone = null
+                                                expandedToneId = null
+                                                variantsByToneId.clear()
+                                                localError = null
+                                                controller.signOutTone3000()
+                                            },
+                                        ) {
                                             Text(s.tone3000SignOut, color = MaterialTheme.colorScheme.error)
                                         }
                                     }
