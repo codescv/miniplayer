@@ -899,6 +899,420 @@ class LanStudioServerTest {
         }
     }
 
+    @Test
+    fun enforcesStrictSameOriginCsrfSecFetchSiteRefererAndFramingHeaders() {
+        val port = server.boundPort
+        val validBody = """{"name":"SameOriginPlaylist","isPracticePlaylist":false}"""
+        val validLen = validBody.toByteArray(Charsets.UTF_8).size
+
+        // 1. Helper unit matrix: default port 80, IPv6 brackets/zones, https scheme mismatch
+        assertTrue(LanStudioServer.isSameOrigin("http://127.0.0.1:$port", "127.0.0.1:$port"))
+        assertTrue(LanStudioServer.isSameOrigin("http://127.0.0.1", "127.0.0.1:80"))
+        assertTrue(LanStudioServer.isSameOrigin("http://127.0.0.1:80", "127.0.0.1"))
+        assertTrue(LanStudioServer.isSameOrigin("http://LOCALHOST:$port", "localhost:$port"))
+        assertTrue(LanStudioServer.isSameOrigin("http://[::1]:$port", "[::1]:$port"))
+        assertTrue(LanStudioServer.isSameOrigin("http://[0:0:0:0:0:0:0:1]:$port", "[::1]:$port"))
+        assertTrue(LanStudioServer.isSameOrigin("http://[::1]:80", "[::1]"))
+        assertTrue(LanStudioServer.isSameOrigin("http://[FE80::1%wlan0]:$port", "[fe80::1%25wlan0]:$port"))
+        assertFalse(LanStudioServer.isSameOrigin("https://127.0.0.1:$port", "127.0.0.1:$port"))
+        assertFalse(LanStudioServer.isSameOrigin("https://127.0.0.1", "127.0.0.1:443"))
+        assertFalse(LanStudioServer.isSameOrigin("http://localhost:3000", "127.0.0.1:$port"))
+        assertFalse(LanStudioServer.isSameOrigin("http://127.0.0.1:3000", "127.0.0.1:$port"))
+        assertFalse(LanStudioServer.isSameOrigin("http://192.168.1.99:$port", "192.168.1.10:$port"))
+        assertFalse(LanStudioServer.isSameOrigin("http://[::1]:3000", "[::1]:$port"))
+        assertFalse(LanStudioServer.isSameOrigin("http://[::ffff:127.0.0.1]:$port", "127.0.0.1:$port"))
+        assertFalse(LanStudioServer.isSameOrigin("null", "127.0.0.1:$port"))
+
+        // 2. Cross-port Origin: http://localhost:3000 against Host: 127.0.0.1:<port> -> 403
+        assertEquals(
+            403,
+            rawSocketStatus(
+                port = port,
+                rawHttp = buildString {
+                    append("POST /api/playlists HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Origin: http://localhost:3000\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Content-Length: $validLen\r\n")
+                    append("Connection: close\r\n\r\n")
+                    append(validBody)
+                },
+            ),
+        )
+
+        // 2b. Same-IP cross-port Origin: http://127.0.0.1:3000 against Host: 127.0.0.1:<port> -> 403
+        assertEquals(
+            403,
+            rawSocketStatus(
+                port = port,
+                rawHttp = buildString {
+                    append("POST /api/playlists HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Origin: http://127.0.0.1:3000\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Content-Length: $validLen\r\n")
+                    append("Connection: close\r\n\r\n")
+                    append(validBody)
+                },
+            ),
+        )
+
+        // 3. Cross-LAN-host Origin: http://192.168.1.99:<port> against Host: 192.168.1.10:<port> -> 403
+        assertEquals(
+            403,
+            rawSocketStatus(
+                port = port,
+                rawHttp = buildString {
+                    append("POST /api/playlists HTTP/1.1\r\n")
+                    append("Host: 192.168.1.10:$port\r\n")
+                    append("Origin: http://192.168.1.99:$port\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Content-Length: $validLen\r\n")
+                    append("Connection: close\r\n\r\n")
+                    append(validBody)
+                },
+            ),
+        )
+
+        // 4. Same-origin Origin: http://127.0.0.1:<port> against Host: 127.0.0.1:<port> -> allowed (201)
+        val sameOriginResp = rawSocketResponse(
+            port = port,
+            rawHttp = buildString {
+                append("POST /api/playlists HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:$port\r\n")
+                append("Origin: http://127.0.0.1:$port\r\n")
+                append("Sec-Fetch-Site: same-origin\r\n")
+                append("Content-Type: application/json\r\n")
+                append("Content-Length: $validLen\r\n")
+                append("Connection: close\r\n\r\n")
+                append(validBody)
+            },
+        )
+        assertEquals(201, sameOriginResp.status)
+
+        // 5. Sec-Fetch-Site: cross-site (and same-site) rejected on mutating requests & /api/*; none allowed
+        assertEquals(
+            403,
+            rawSocketStatus(
+                port = port,
+                rawHttp = buildString {
+                    append("POST /api/playlists HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Sec-Fetch-Site: cross-site\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Content-Length: $validLen\r\n")
+                    append("Connection: close\r\n\r\n")
+                    append(validBody)
+                },
+            ),
+        )
+        assertEquals(
+            403,
+            rawSocketStatus(
+                port = port,
+                rawHttp = buildString {
+                    append("GET /api/items HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Sec-Fetch-Site: cross-site\r\n")
+                    append("Connection: close\r\n\r\n")
+                },
+            ),
+        )
+        assertEquals(
+            403,
+            rawSocketStatus(
+                port = port,
+                rawHttp = buildString {
+                    append("POST /api/playlists HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Sec-Fetch-Site: same-site\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Content-Length: $validLen\r\n")
+                    append("Connection: close\r\n\r\n")
+                    append(validBody)
+                },
+            ),
+        )
+        assertEquals(
+            200,
+            rawSocketStatus(
+                port = port,
+                rawHttp = buildString {
+                    append("GET /api/status HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Sec-Fetch-Site: none\r\n")
+                    append("Connection: close\r\n\r\n")
+                },
+            ),
+        )
+        // Top-level GET / navigation with Sec-Fetch-Site: cross-site remains reachable
+        assertEquals(
+            200,
+            rawSocketStatus(
+                port = port,
+                rawHttp = buildString {
+                    append("GET / HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Sec-Fetch-Site: cross-site\r\n")
+                    append("Connection: close\r\n\r\n")
+                },
+            ),
+        )
+
+        // 6. Cross-origin Referer without Origin -> 403; same-origin Referer without Origin -> allowed
+        assertEquals(
+            403,
+            rawSocketStatus(
+                port = port,
+                rawHttp = buildString {
+                    append("POST /api/playlists HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Referer: http://127.0.0.1:3000/attack\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Content-Length: $validLen\r\n")
+                    append("Connection: close\r\n\r\n")
+                    append(validBody)
+                },
+            ),
+        )
+        assertEquals(
+            201,
+            rawSocketStatus(
+                port = port,
+                rawHttp = buildString {
+                    append("POST /api/playlists HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Referer: http://127.0.0.1:$port/?tab=playlists\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Content-Length: $validLen\r\n")
+                    append("Connection: close\r\n\r\n")
+                    append(validBody)
+                },
+            ),
+        )
+
+        // 7. Duplicate security/framing headers -> HTTP 400
+        val duplicateCases = listOf(
+            "Host: 127.0.0.1:$port\r\nHost: 127.0.0.1:$port\r\n",
+            "Host: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\n",
+            "Host: 127.0.0.1:$port\r\nReferer: http://127.0.0.1:$port/\r\nReferer: http://127.0.0.1:$port/\r\n",
+            "Host: 127.0.0.1:$port\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-origin\r\n",
+            "Host: 127.0.0.1:$port\r\nContent-Length: 0\r\nContent-Length: 0\r\n",
+            "Host: 127.0.0.1:$port\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+            "Host: 127.0.0.1:$port\r\nAuthorization: Bearer 1234\r\nAuthorization: Bearer 5678\r\n",
+            "Host: 127.0.0.1:$port\r\nX-Lan-Token: 1234\r\nX-Lan-Token: 5678\r\n",
+            "Host: 127.0.0.1:$port\r\nX-Session-Token: 1234\r\nX-Session-Token: 5678\r\n",
+        )
+        for (hdrBlock in duplicateCases) {
+            assertEquals(
+                "Expected 400 for duplicate sensitive header block:\n$hdrBlock",
+                400,
+                rawSocketStatus(
+                    port = port,
+                    rawHttp = "GET /api/status HTTP/1.1\r\n${hdrBlock}Connection: close\r\n\r\n",
+                ),
+            )
+        }
+
+        // 8. Combined Transfer-Encoding + Content-Length framing -> HTTP 400
+        assertEquals(
+            400,
+            rawSocketStatus(
+                port = port,
+                rawHttp = buildString {
+                    append("POST /api/playlists HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Transfer-Encoding: chunked\r\n")
+                    append("Content-Length: 5\r\n")
+                    append("Connection: close\r\n\r\n")
+                    append("0\r\n\r\n")
+                },
+            ),
+        )
+    }
+
+    @Test
+    fun throttlesPinBruteForceAcrossAllThreeEntryPointsCapsAuthBodyAndResetsOnRotation() {
+        val pinServer = LanStudioServer(
+            config = LanServerConfig(
+                port = 0,
+                bindAddress = "127.0.0.1",
+                sessionPin = "4826",
+                maxAuthBodyBytes = 4 * 1024,
+                pinMaxFailedAttempts = 5,
+                pinBaseLockoutMs = 30_000L,
+            ),
+            core = fakeCore,
+            storage = storageGateway,
+        )
+        pinServer.start()
+        try {
+            val port = pinServer.boundPort
+            val pinBase = "http://127.0.0.1:$port"
+
+            // 1. Oversized unauthenticated POST /api/auth body rejected with 413 (Content-Length and chunked)
+            val hugePinJson = """{"pin":"${"0".repeat(5000)}"}"""
+            val oversizedClResp = httpRequest(
+                method = "POST",
+                path = "/api/auth",
+                jsonBody = hugePinJson,
+                overrideBaseUrl = pinBase,
+            )
+            assertEquals(413, oversizedClResp.status)
+
+            val oversizedChunkPayload = """{"pin":"${"1".repeat(5000)}"}""".toByteArray(Charsets.UTF_8)
+            val oversizedChunkedResp = rawSocketResponse(
+                port = port,
+                rawHttp = buildString {
+                    append("POST /api/auth HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Transfer-Encoding: chunked\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Connection: close\r\n\r\n")
+                    append(oversizedChunkPayload.size.toString(16)).append("\r\n")
+                    append(String(oversizedChunkPayload, Charsets.UTF_8)).append("\r\n")
+                    append("0\r\n\r\n")
+                },
+            )
+            assertEquals(413, oversizedChunkedResp.status)
+
+            // 2. Shared per-IP brute-force lockout across POST /api/auth, GET /?token=wrong, and /api/*
+            // Attempt 1 & 2 via POST /api/auth
+            assertEquals(401, httpRequest("POST", "/api/auth", jsonBody = """{"pin":"0001"}""", overrideBaseUrl = pinBase).status)
+            assertEquals(401, httpRequest("POST", "/api/auth", jsonBody = """{"pin":"0002"}""", overrideBaseUrl = pinBase).status)
+
+            // Attempt 3 via GET /?token=wrong (no Set-Cookie leaked)
+            val badRootGet = httpRequest("GET", "/?token=0003", overrideBaseUrl = pinBase)
+            assertEquals(200, badRootGet.status)
+            assertFalse("Wrong ?token= must never set auth cookie", badRootGet.headers.containsKey("set-cookie"))
+
+            // Attempt 4 via /api/items with wrong X-Lan-Token
+            assertEquals(
+                401,
+                httpRequest("GET", "/api/items", headers = mapOf("X-Lan-Token" to "0004"), overrideBaseUrl = pinBase).status,
+            )
+
+            // Attempt 5 via HEAD /?token=wrong triggers lockout -> 429 + Retry-After!
+            val lockedHeadRoot = httpRequest("HEAD", "/?token=0005", overrideBaseUrl = pinBase)
+            assertEquals(429, lockedHeadRoot.status)
+            val retryAfterHead = lockedHeadRoot.headers["retry-after"]?.toLongOrNull()
+            assertNotNull("Expected Retry-After header on 429", retryAfterHead)
+            assertTrue("Expected positive Retry-After", retryAfterHead!! > 0L)
+
+            // Once locked out, ALL THREE entry points reject even the CORRECT PIN with 429 + Retry-After
+            val lockedAuth = httpRequest("POST", "/api/auth", jsonBody = """{"pin":"4826"}""", overrideBaseUrl = pinBase)
+            assertEquals(429, lockedAuth.status)
+            assertTrue((lockedAuth.headers["retry-after"]?.toLongOrNull() ?: 0L) > 0L)
+
+            val lockedRootWithGoodToken = httpRequest("GET", "/?token=4826", overrideBaseUrl = pinBase)
+            assertEquals(429, lockedRootWithGoodToken.status)
+            assertFalse(lockedRootWithGoodToken.headers.containsKey("set-cookie"))
+            assertTrue((lockedRootWithGoodToken.headers["retry-after"]?.toLongOrNull() ?: 0L) > 0L)
+
+            val lockedApiWithGoodToken = httpRequest(
+                "GET",
+                "/api/items",
+                headers = mapOf("X-Lan-Token" to "4826"),
+                overrideBaseUrl = pinBase,
+            )
+            assertEquals(429, lockedApiWithGoodToken.status)
+            assertTrue((lockedApiWithGoodToken.headers["retry-after"]?.toLongOrNull() ?: 0L) > 0L)
+
+            // Plain GET / without ?token= has no PIN oracle and still serves the SPA shell
+            val plainRoot = httpRequest("GET", "/", overrideBaseUrl = pinBase)
+            assertEquals(200, plainRoot.status)
+            assertFalse(plainRoot.headers.containsKey("set-cookie"))
+
+            // 3. Rotating sessionPin clears lockout immediately across all entry points
+            pinServer.sessionPin = "7391"
+            val afterRotateRoot = httpRequest("GET", "/?token=7391", overrideBaseUrl = pinBase)
+            assertEquals(200, afterRotateRoot.status)
+            assertTrue(
+                "Valid ?token= after PIN rotation should set HttpOnly SameSite=Strict cookie",
+                afterRotateRoot.headers["set-cookie"]?.contains("miniplayer_lan_token=7391") == true,
+            )
+            assertEquals(
+                200,
+                httpRequest("POST", "/api/auth", jsonBody = """{"pin":"7391"}""", overrideBaseUrl = pinBase).status,
+            )
+
+            // 4. Exhaust solely via GET /?token=wrong (5 times) -> 429 on 5th attempt
+            for (i in 1..4) {
+                val r = httpRequest("GET", "/?token=900$i", overrideBaseUrl = pinBase)
+                assertEquals(200, r.status)
+                assertFalse(r.headers.containsKey("set-cookie"))
+            }
+            val fifthRootWrong = httpRequest("GET", "/?token=9005", overrideBaseUrl = pinBase)
+            assertEquals(429, fifthRootWrong.status)
+            assertTrue((fifthRootWrong.headers["retry-after"]?.toLongOrNull() ?: 0L) > 0L)
+
+            // 5. Server restart clears lockout state
+            pinServer.stop()
+            pinServer.start()
+            val restartedBase = "http://127.0.0.1:${pinServer.boundPort}"
+            assertEquals(
+                200,
+                httpRequest("POST", "/api/auth", jsonBody = """{"pin":"7391"}""", overrideBaseUrl = restartedBase).status,
+            )
+        } finally {
+            pinServer.stop()
+        }
+    }
+
+    @Test
+    fun pinRateLimiterBoundsTrackedClientsAndExpiresLockouts() {
+        var nowMs = 1_000L
+        val limiter = LanPinRateLimiter(
+            maxFailedAttempts = 3,
+            failureWindowMs = 60_000L,
+            baseLockoutMs = 10_000L,
+            maxLockoutMs = 40_000L,
+            maxTrackedClients = 4,
+            clockMs = { nowMs },
+        )
+
+        // Lock out 192.168.1.10 after 3 failures
+        assertEquals(null, limiter.recordFailure("192.168.1.10"))
+        assertEquals(null, limiter.recordFailure("192.168.1.10"))
+        assertEquals(10L, limiter.recordFailure("192.168.1.10"))
+        assertEquals(10L, limiter.checkLockedOutSeconds("192.168.1.10"))
+
+        // Flooding many other IPs stays bounded at maxTrackedClients=4 and preserves the active lockout
+        for (octet in 20..40) {
+            limiter.recordFailure("192.168.1.$octet")
+        }
+        assertTrue("Map must stay bounded <= 4", limiter.trackedClientCount() <= 4)
+        assertEquals(10L, limiter.checkLockedOutSeconds("192.168.1.10"))
+
+        // Advance clock past lockout expiry -> client unlocked
+        nowMs += 11_000L
+        assertEquals(null, limiter.checkLockedOutSeconds("192.168.1.10"))
+    }
+
+    @Test
+    fun emitsClickjackingAndReferrerSecurityHeadersOnRootAndApiResponses() {
+        val rootResp = httpRequest("GET", "/")
+        assertEquals(200, rootResp.status)
+        assertEquals("DENY", rootResp.headers["x-frame-options"])
+        assertEquals("frame-ancestors 'none'", rootResp.headers["content-security-policy"])
+        assertEquals("no-referrer", rootResp.headers["referrer-policy"])
+        assertEquals("nosniff", rootResp.headers["x-content-type-options"])
+
+        val apiResp = httpRequest("GET", "/api/status")
+        assertEquals(200, apiResp.status)
+        assertEquals("DENY", apiResp.headers["x-frame-options"])
+        assertEquals("frame-ancestors 'none'", apiResp.headers["content-security-policy"])
+        assertEquals("no-referrer", apiResp.headers["referrer-policy"])
+        assertEquals("nosniff", apiResp.headers["x-content-type-options"])
+
+        val errorResp = httpRequest("GET", "/api/does-not-exist")
+        assertEquals(404, errorResp.status)
+        assertEquals("DENY", errorResp.headers["x-frame-options"])
+        assertEquals("frame-ancestors 'none'", errorResp.headers["content-security-policy"])
+        assertEquals("no-referrer", errorResp.headers["referrer-policy"])
+        assertEquals("nosniff", errorResp.headers["x-content-type-options"])
+    }
+
     // ---------------- Test HTTP Client & Fake Core Implementation ----------------
 
     private data class RawHttpResponse(
@@ -956,14 +1370,36 @@ class LanStudioServerTest {
         )
     }
 
-    private fun rawSocketStatus(port: Int, rawHttp: String): Int {
+    private fun rawSocketStatus(port: Int, rawHttp: String): Int =
+        rawSocketResponse(port, rawHttp).status
+
+    private fun rawSocketResponse(port: Int, rawHttp: String): RawHttpResponse {
         Socket("127.0.0.1", port).use { sock ->
             sock.soTimeout = 5_000
             sock.getOutputStream().write(rawHttp.toByteArray(Charsets.UTF_8))
             sock.getOutputStream().flush()
-            val responseText = sock.getInputStream().readBytes().toString(Charsets.UTF_8)
-            val statusLine = responseText.lineSequence().firstOrNull().orEmpty()
-            return statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: -1
+            val rawBytes = sock.getInputStream().readBytes()
+            val rawText = String(rawBytes, Charsets.ISO_8859_1)
+            val sepIdx = rawText.indexOf("\r\n\r\n")
+            val headerPart = if (sepIdx >= 0) rawText.substring(0, sepIdx) else rawText
+            val bodyBytes = if (sepIdx >= 0) rawBytes.copyOfRange(sepIdx + 4, rawBytes.size) else ByteArray(0)
+            val lines = headerPart.split("\r\n")
+            val status = lines.firstOrNull().orEmpty().split(' ').getOrNull(1)?.toIntOrNull() ?: -1
+            val headers = LinkedHashMap<String, String>()
+            for (line in lines.drop(1)) {
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    val k = line.substring(0, colon).trim().lowercase(Locale.ROOT)
+                    val v = line.substring(colon + 1).trim()
+                    headers[k] = v
+                }
+            }
+            return RawHttpResponse(
+                status = status,
+                contentType = headers["content-type"].orEmpty(),
+                headers = headers,
+                bodyBytes = bodyBytes,
+            )
         }
     }
 }

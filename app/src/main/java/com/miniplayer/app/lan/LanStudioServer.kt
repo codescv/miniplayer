@@ -51,7 +51,6 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
-import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -79,6 +78,12 @@ data class LanServerConfig(
     val allowedUploadExtensions: Set<String> = LanPathUtils.DEFAULT_ALLOWED_UPLOAD_EXTENSIONS,
     val clientAddressValidator: (InetAddress) -> Boolean = LanStudioServer::isAllowedLanAddress,
     val currentlyPlayingItemIdProvider: () -> Long? = { null },
+    val maxAuthBodyBytes: Int = 4 * 1024,
+    val pinMaxFailedAttempts: Int = LanPinRateLimiter.DEFAULT_MAX_FAILED_ATTEMPTS,
+    val pinFailureWindowMs: Long = LanPinRateLimiter.DEFAULT_FAILURE_WINDOW_MS,
+    val pinBaseLockoutMs: Long = LanPinRateLimiter.DEFAULT_BASE_LOCKOUT_MS,
+    val pinMaxLockoutMs: Long = LanPinRateLimiter.DEFAULT_MAX_LOCKOUT_MS,
+    val pinMaxTrackedClients: Int = LanPinRateLimiter.DEFAULT_MAX_TRACKED_CLIENTS,
 )
 
 sealed interface LanServerEvent {
@@ -109,10 +114,15 @@ sealed interface LanServerEvent {
  * - Strict LAN / loopback socket firewall ([isAllowedLanAddress]): permits ONLY `127.0.0.0/8`,
  *   `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, link-local (`169.254.0.0/16`, `fe80::/10`),
  *   loopback `::1`, and IPv6 ULA/site-local (`fc00::/7`, `fec0::/10`).
- * - Strict `Host` & `Origin` header validation using syntactic IP parsing (zero DNS lookup) to
- *   prevent DNS rebinding and cross-origin CSRF attacks from untrusted web pages.
+ * - Pure-syntactic `Host` validation (zero DNS lookup), duplicate security/framing header rejection
+ *   (`400`), ambiguous `Transfer-Encoding` + `Content-Length` rejection (`400`), and strict
+ *   same-origin `Origin` / `Sec-Fetch-Site` / fallback `Referer` CSRF enforcement (`403`).
  * - Optional constant-time session PIN / token check (`X-Lan-Token`, `Authorization: Bearer`,
- *   `?token=`, or `HttpOnly; SameSite=Strict` cookie).
+ *   `?token=`, or `HttpOnly; SameSite=Strict` cookie) with shared per-IP brute-force lockout
+ *   (`429` + `Retry-After`) across `POST /api/auth`, `GET/HEAD /?token=`, and `/api/...`, plus a
+ *   tight unauthenticated `POST /api/auth` body cap.
+ * - Unconditional `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+ *   `X-Frame-Options: DENY`, and `Content-Security-Policy: frame-ancestors 'none'` response headers.
  */
 class LanStudioServer(
     val config: LanServerConfig = LanServerConfig(),
@@ -157,8 +167,23 @@ class LanStudioServer(
     @Volatile
     private var executor: ExecutorService? = null
 
+    private val pinRateLimiter = LanPinRateLimiter(
+        maxFailedAttempts = config.pinMaxFailedAttempts,
+        failureWindowMs = config.pinFailureWindowMs,
+        baseLockoutMs = config.pinBaseLockoutMs,
+        maxLockoutMs = config.pinMaxLockoutMs,
+        maxTrackedClients = config.pinMaxTrackedClients,
+    )
+
     @Volatile
-    var sessionPin: String? = config.sessionPin
+    private var _sessionPin: String? = config.sessionPin
+
+    var sessionPin: String?
+        get() = _sessionPin
+        set(value) {
+            _sessionPin = value
+            pinRateLimiter.reset()
+        }
 
     @Volatile
     var boundPort: Int = -1
@@ -189,6 +214,7 @@ class LanStudioServer(
         }
         boundPort = ss.localPort
         serverSocket = ss
+        pinRateLimiter.reset()
         running.set(true)
 
         val pool = Executors.newCachedThreadPool { runnable ->
@@ -217,6 +243,7 @@ class LanStudioServer(
         executor?.shutdownNow()
         executor = null
         boundPort = -1
+        pinRateLimiter.reset()
         _events.tryEmit(LanServerEvent.Stopped)
         AppDiagLog.log(AppDiagLog.TAG_LAN, "server stopped")
     }
@@ -323,6 +350,7 @@ class LanStudioServer(
             val protocol = parts.getOrNull(2)?.uppercase(Locale.ROOT) ?: "HTTP/1.1"
 
             val headers = LinkedHashMap<String, String>()
+            var duplicateSensitiveHeader: String? = null
             var headerError = false
             var headerCount = 0
             while (true) {
@@ -346,7 +374,12 @@ class LanStudioServer(
                 if (colon > 0) {
                     val key = line.substring(0, colon).trim().lowercase(Locale.ROOT)
                     val value = line.substring(colon + 1).trim()
-                    headers[key] = value
+                    val prev = headers.put(key, value)
+                    if (prev != null && key in SINGLE_VALUE_SECURITY_AND_FRAMING_HEADERS) {
+                        if (duplicateSensitiveHeader == null) {
+                            duplicateSensitiveHeader = key
+                        }
+                    }
                 }
             }
             if (headerError) break
@@ -361,6 +394,7 @@ class LanStudioServer(
                     method = method,
                     rawTarget = rawTarget,
                     headers = headers,
+                    duplicateSensitiveHeader = duplicateSensitiveHeader,
                     input = input,
                     output = output,
                     requestWantsClose = shouldClose,
@@ -375,6 +409,7 @@ class LanStudioServer(
         method: String,
         rawTarget: String,
         headers: Map<String, String>,
+        duplicateSensitiveHeader: String?,
         input: InputStream,
         output: OutputStream,
         requestWantsClose: Boolean,
@@ -385,8 +420,13 @@ class LanStudioServer(
         val rawQuery = if (qIdx >= 0) rawTarget.substring(qIdx + 1) else ""
 
         try {
+            validateRequestFramingAndSecurityHeaders(
+                method = method,
+                rawPath = rawPath,
+                headers = headers,
+                duplicateSensitiveHeader = duplicateSensitiveHeader,
+            )
             validateUriRoutePath(rawPath)
-            validateHostAndOrigin(method, headers)
             val query = parseQueryString(rawQuery)
 
             // Serve SPA shell and auth endpoint prior to PIN gate so browser can enter PIN
@@ -401,7 +441,7 @@ class LanStudioServer(
                 return handleAuth(clientIp, headers, input, output, requestWantsClose)
             }
 
-            verifySessionPinIfConfigured(headers, query)
+            verifySessionPinIfConfigured(clientIp, headers, query)
 
             if (config.readOnly && method in setOf("POST", "PUT", "DELETE", "PATCH")) {
                 throw LanHttpException(403, "Forbidden", "LAN Web Studio is in read-only mode")
@@ -547,8 +587,19 @@ class LanStudioServer(
             }
         } catch (e: LanHttpException) {
             recordRequest(clientIp, method, rawPath, e.status)
-            val extra = if (e.status == 401) listOf("authRequired" to JsonValue.Bool(true)) else emptyList()
-            writeJsonError(output, e.status, e.reason, e.message, headOnly, close = true, extraFields = extra)
+            val extra = ArrayList<Pair<String, JsonValue>>(1 + e.extraJsonFields.size)
+            if (e.status == 401) extra.add("authRequired" to JsonValue.Bool(true))
+            extra.addAll(e.extraJsonFields)
+            writeJsonError(
+                out = output,
+                status = e.status,
+                reason = e.reason,
+                message = e.message,
+                headOnly = headOnly,
+                close = true,
+                extraFields = extra,
+                extraHeaders = e.extraHeaders,
+            )
             return false
         } catch (e: IllegalArgumentException) {
             recordRequest(clientIp, method, rawPath, 400)
@@ -594,13 +645,33 @@ class LanStudioServer(
         headOnly: Boolean,
         closeConnection: Boolean,
     ): Boolean {
-        val htmlBytes = LanStudioWebApp.renderHtml(language = currentLanguage()).toByteArray(Charsets.UTF_8)
-        val extraHeaders = ArrayList<Pair<String, String>>(2)
         val expectedPin = sessionPin?.takeIf { it.isNotBlank() }
-        val providedToken = query["token"]
-        if (expectedPin != null && !providedToken.isNullOrEmpty() && constantTimeEquals(expectedPin, providedToken)) {
-            extraHeaders.add("Set-Cookie" to "miniplayer_lan_token=${encodeCookieValue(expectedPin)}; Path=/; HttpOnly; SameSite=Strict")
+        val hasTokenParam = query.containsKey("token")
+        val providedToken = query["token"]?.trim()
+        val extraHeaders = ArrayList<Pair<String, String>>(2)
+        if (expectedPin != null && hasTokenParam) {
+            pinRateLimiter.checkLockedOutSeconds(clientIp)?.let { retryAfter ->
+                AppDiagLog.log(
+                    AppDiagLog.TAG_LAN,
+                    "web root token rejected client=$clientIp reason=rate_limited retryAfter=${retryAfter}s",
+                )
+                throwPinRateLimited(retryAfter)
+            }
+            if (!providedToken.isNullOrEmpty() && constantTimeEquals(expectedPin, providedToken)) {
+                pinRateLimiter.recordSuccess(clientIp)
+                extraHeaders.add("Set-Cookie" to "miniplayer_lan_token=${encodeCookieValue(expectedPin)}; Path=/; HttpOnly; SameSite=Strict")
+            } else {
+                val retryAfter = pinRateLimiter.recordFailure(clientIp)
+                AppDiagLog.log(
+                    AppDiagLog.TAG_LAN,
+                    "web root token rejected client=$clientIp reason=${if (retryAfter != null) "rate_limited" else "invalid_pin"}",
+                )
+                if (retryAfter != null) {
+                    throwPinRateLimited(retryAfter)
+                }
+            }
         }
+        val htmlBytes = LanStudioWebApp.renderHtml(language = currentLanguage()).toByteArray(Charsets.UTF_8)
         recordRequest(clientIp, if (headOnly) "HEAD" else "GET", "/", 200)
         writeSimpleResponse(
             out = output,
@@ -622,18 +693,35 @@ class LanStudioServer(
         output: OutputStream,
         closeConnection: Boolean,
     ): Boolean {
-        val (bodyText, mustClose) = readBoundedUtf8Body(headers, input, config.maxJsonBodyBytes)
-        val body = LanJson.parseObject(bodyText)
         val expectedPin = sessionPin?.takeIf { it.isNotBlank() }
+        if (expectedPin != null) {
+            pinRateLimiter.checkLockedOutSeconds(clientIp)?.let { retryAfter ->
+                AppDiagLog.log(
+                    AppDiagLog.TAG_LAN,
+                    "auth rejected client=$clientIp reason=rate_limited retryAfter=${retryAfter}s",
+                )
+                throwPinRateLimited(retryAfter)
+            }
+        }
+        val (bodyText, mustClose) = readBoundedUtf8Body(headers, input, config.maxAuthBodyBytes)
+        val body = LanJson.parseObject(bodyText)
         if (expectedPin == null) {
             recordRequest(clientIp, "POST", "/api/auth", 200)
             return writeJsonOk(output, LanJson.obj("ok" to JsonValue.Bool(true), "authRequired" to JsonValue.Bool(false)), headOnly = false, close = closeConnection || mustClose)
         }
         val candidatePin = body.str("pin").orEmpty()
         if (!constantTimeEquals(expectedPin, candidatePin)) {
-            AppDiagLog.log(AppDiagLog.TAG_LAN, "auth rejected client=$clientIp reason=invalid_pin")
+            val retryAfter = pinRateLimiter.recordFailure(clientIp)
+            AppDiagLog.log(
+                AppDiagLog.TAG_LAN,
+                "auth rejected client=$clientIp reason=${if (retryAfter != null) "rate_limited" else "invalid_pin"}",
+            )
+            if (retryAfter != null) {
+                throwPinRateLimited(retryAfter)
+            }
             throw LanHttpException(401, "Unauthorized", "Invalid PIN code")
         }
+        pinRateLimiter.recordSuccess(clientIp)
         val cookie = "miniplayer_lan_token=${encodeCookieValue(expectedPin)}; Path=/; HttpOnly; SameSite=Strict"
         recordRequest(clientIp, "POST", "/api/auth", 200)
         return writeJsonOk(
@@ -2292,37 +2380,116 @@ class LanStudioServer(
         )
     }
 
-    private fun verifySessionPinIfConfigured(headers: Map<String, String>, query: Map<String, String>) {
-        val expectedPin = sessionPin?.takeIf { it.isNotBlank() } ?: return
-        val headerToken = headers["x-lan-token"]?.trim()
-            ?: headers["authorization"]?.let { auth ->
-                if (auth.startsWith("Bearer ", ignoreCase = true)) auth.substring(7).trim() else null
-            }
-        val queryToken = query["token"]?.trim()
-        val cookieToken = extractCookie(headers["cookie"], "miniplayer_lan_token")
-
-        val candidate = headerToken ?: queryToken ?: cookieToken
-        if (candidate.isNullOrEmpty() || !constantTimeEquals(expectedPin, candidate)) {
-            throw LanHttpException(401, "Unauthorized", "Valid LAN session PIN required")
-        }
+    private fun throwPinRateLimited(retryAfterSeconds: Long): Nothing {
+        val safeRetry = retryAfterSeconds.coerceAtLeast(1L)
+        throw LanHttpException(
+            status = 429,
+            reason = "Too Many Requests",
+            message = "Too many failed PIN attempts. Retry after ${safeRetry}s",
+            extraHeaders = listOf("Retry-After" to safeRetry.toString()),
+            extraJsonFields = listOf(
+                "retryAfterSeconds" to JsonValue.Num(safeRetry),
+                "authRequired" to JsonValue.Bool(true),
+            ),
+        )
     }
 
-    private fun validateHostAndOrigin(method: String, headers: Map<String, String>) {
+    private fun verifySessionPinIfConfigured(
+        clientIp: String,
+        headers: Map<String, String>,
+        query: Map<String, String>,
+    ) {
+        val expectedPin = sessionPin?.takeIf { it.isNotBlank() } ?: return
+        pinRateLimiter.checkLockedOutSeconds(clientIp)?.let { retryAfter ->
+            AppDiagLog.log(
+                AppDiagLog.TAG_LAN,
+                "api auth rejected client=$clientIp reason=rate_limited retryAfter=${retryAfter}s",
+            )
+            throwPinRateLimited(retryAfter)
+        }
+
+        val rawLanTokenHeader = headers["x-lan-token"]
+        val rawAuthHeader = headers["authorization"]
+        val headerToken = rawLanTokenHeader?.trim()?.takeIf { it.isNotEmpty() }
+            ?: rawAuthHeader?.let { auth ->
+                if (auth.startsWith("Bearer ", ignoreCase = true)) {
+                    auth.substring(7).trim().takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+            }
+        val hasQueryToken = query.containsKey("token")
+        val queryToken = query["token"]?.trim()?.takeIf { it.isNotEmpty() }
+        val cookieToken = extractCookie(headers["cookie"], "miniplayer_lan_token")?.takeIf { it.isNotEmpty() }
+
+        val candidate = headerToken ?: queryToken ?: cookieToken
+        if (candidate != null && constantTimeEquals(expectedPin, candidate)) {
+            pinRateLimiter.recordSuccess(clientIp)
+            return
+        }
+
+        val attemptedCredential = rawLanTokenHeader != null || rawAuthHeader != null || hasQueryToken || cookieToken != null
+        if (attemptedCredential) {
+            val retryAfter = pinRateLimiter.recordFailure(clientIp)
+            AppDiagLog.log(
+                AppDiagLog.TAG_LAN,
+                "api auth rejected client=$clientIp reason=${if (retryAfter != null) "rate_limited" else "invalid_pin"}",
+            )
+            if (retryAfter != null) {
+                throwPinRateLimited(retryAfter)
+            }
+        }
+        throw LanHttpException(401, "Unauthorized", "Valid LAN session PIN required")
+    }
+
+    private fun validateRequestFramingAndSecurityHeaders(
+        method: String,
+        rawPath: String,
+        headers: Map<String, String>,
+        duplicateSensitiveHeader: String?,
+    ) {
+        if (duplicateSensitiveHeader != null) {
+            throw LanHttpException(400, "Bad Request", "Duplicate $duplicateSensitiveHeader header")
+        }
+
+        val transferEncoding = headers["transfer-encoding"]
+        val contentLength = headers["content-length"]
+        if (transferEncoding != null && contentLength != null) {
+            throw LanHttpException(400, "Bad Request", "Ambiguous framing: both Transfer-Encoding and Content-Length present")
+        }
+        if (transferEncoding != null && !transferEncoding.trim().equals("chunked", ignoreCase = true)) {
+            throw LanHttpException(400, "Bad Request", "Unsupported Transfer-Encoding header")
+        }
+        if (contentLength != null) {
+            val parsedLen = contentLength.trim().toLongOrNull()
+            if (parsedLen == null || parsedLen < 0L) {
+                throw LanHttpException(400, "Bad Request", "Invalid Content-Length header")
+            }
+        }
+
         val hostHeader = headers["host"]?.trim()
-        if (!hostHeader.isNullOrEmpty() && !isAllowedHostAuthority(hostHeader)) {
+        if (headers.containsKey("host") && (hostHeader.isNullOrEmpty() || !isAllowedHostAuthority(hostHeader))) {
             throw LanHttpException(403, "Forbidden", "Disallowed Host header (DNS rebinding protection)")
         }
-        if (method in setOf("POST", "PUT", "DELETE", "PATCH")) {
-            val originHeader = headers["origin"]?.trim()
-            if (!originHeader.isNullOrEmpty()) {
-                val originHost = if (originHeader.equals("null", ignoreCase = true)) {
-                    null
-                } else {
-                    runCatching { URI(originHeader).host }.getOrNull()
-                }
-                if (originHost.isNullOrEmpty() || !isAllowedHostNameOrLiteral(originHost)) {
-                    throw LanHttpException(403, "Forbidden", "Cross-origin state mutation blocked")
-                }
+
+        val isMutating = method !in SAFE_HTTP_METHODS
+        val isApiRoute = rawPath.startsWith("/api/")
+        if (isMutating || isApiRoute) {
+            val secFetchSite = headers["sec-fetch-site"]?.trim()?.lowercase(Locale.ROOT)
+            if (secFetchSite != null && secFetchSite != "same-origin" && secFetchSite != "none") {
+                throw LanHttpException(403, "Forbidden", "Cross-site request rejected")
+            }
+        }
+
+        val originHeader = headers["origin"]?.trim()
+        if (originHeader != null) {
+            if (!isSameOrigin(originHeader, hostHeader)) {
+                throw LanHttpException(403, "Forbidden", "Cross-origin request blocked")
+            }
+        } else if (isMutating) {
+            val refererHeader = headers["referer"]?.trim()
+            if (refererHeader != null && !isSameOriginReferer(refererHeader, hostHeader)) {
+                throw LanHttpException(403, "Forbidden", "Cross-origin referer blocked")
             }
         }
     }
@@ -2359,8 +2526,15 @@ class LanStudioServer(
             rawOut.flush()
         }
 
-        val te = headers["transfer-encoding"]?.lowercase(Locale.ROOT).orEmpty()
-        if (te.contains("chunked")) {
+        val teRaw = headers["transfer-encoding"]
+        val clHeader = headers["content-length"]
+        if (teRaw != null && clHeader != null) {
+            throw LanHttpException(400, "Bad Request", "Ambiguous framing: both Transfer-Encoding and Content-Length present")
+        }
+        if (teRaw != null) {
+            if (!teRaw.trim().equals("chunked", ignoreCase = true)) {
+                throw LanHttpException(400, "Bad Request", "Unsupported Transfer-Encoding header")
+            }
             return PreparedRequestBody(
                 stream = ChunkedInputStream(rawInput),
                 boundedLength = null,
@@ -2368,7 +2542,6 @@ class LanStudioServer(
             )
         }
 
-        val clHeader = headers["content-length"]
         if (clHeader != null) {
             val len = clHeader.trim().toLongOrNull()
             if (len == null || len < 0L) {
@@ -2600,6 +2773,27 @@ class LanStudioServer(
     companion object {
         const val DEFAULT_PORT = 8088
 
+        private val SAFE_HTTP_METHODS = setOf("GET", "HEAD", "OPTIONS")
+
+        private val SINGLE_VALUE_SECURITY_AND_FRAMING_HEADERS = setOf(
+            "host",
+            "origin",
+            "referer",
+            "sec-fetch-site",
+            "content-length",
+            "transfer-encoding",
+            "authorization",
+            "x-lan-token",
+            "x-session-token",
+        )
+
+        private data class ParsedHostAuthority(
+            val normalizedHost: String,
+            val effectivePort: Int,
+            val isIpv4Literal: Boolean,
+            val isIpv6Literal: Boolean,
+        )
+
         /**
          * Strict LAN / loopback IP firewall:
          * Permits ONLY:
@@ -2662,17 +2856,51 @@ class LanStudioServer(
         }
 
         internal fun isAllowedHostAuthority(authority: String): Boolean {
-            val trimmed = authority.trim()
-            if (trimmed.isEmpty()) return false
-            val hostPart = if (trimmed.startsWith("[")) {
-                val closeBracket = trimmed.indexOf(']')
-                if (closeBracket <= 1) return false
-                trimmed.substring(1, closeBracket)
-            } else {
-                val colon = trimmed.indexOf(':')
-                if (colon >= 0) trimmed.substring(0, colon) else trimmed
+            val parsed = parseHostAuthority(authority.trim(), defaultPort = 80) ?: return false
+            return isAllowedHostNameOrLiteral(parsed.normalizedHost)
+        }
+
+        /**
+         * Pure-syntactic same-origin check for plain HTTP (`http://` only).
+         * Compares normalized host (lowercased, IPv6 brackets stripped and canonicalized including
+         * RFC 6874 `%25` zone normalization) and effective port (default 80 for `http://`; `https://`
+         * is always rejected as cross-scheme on this plain HTTP server).
+         */
+        internal fun isSameOrigin(origin: String, hostHeader: String?): Boolean {
+            if (hostHeader.isNullOrBlank()) return false
+            val trimmedOrigin = origin.trim()
+            if (trimmedOrigin.isBlank() || trimmedOrigin.equals("null", ignoreCase = true)) return false
+            val schemeSep = trimmedOrigin.indexOf("://")
+            if (schemeSep <= 0) return false
+            val scheme = trimmedOrigin.substring(0, schemeSep).lowercase(Locale.ROOT)
+            val defaultOriginPort = when (scheme) {
+                "http" -> 80
+                else -> return false
             }
-            return isAllowedHostNameOrLiteral(hostPart)
+            val parsedOrigin = parseHostAuthority(trimmedOrigin.substring(schemeSep + 3), defaultPort = defaultOriginPort)
+                ?: return false
+            val parsedHost = parseHostAuthority(hostHeader.trim(), defaultPort = 80) ?: return false
+            return parsedOrigin.isIpv4Literal == parsedHost.isIpv4Literal &&
+                parsedOrigin.isIpv6Literal == parsedHost.isIpv6Literal &&
+                parsedOrigin.normalizedHost == parsedHost.normalizedHost &&
+                parsedOrigin.effectivePort == parsedHost.effectivePort
+        }
+
+        internal fun isSameOriginReferer(referer: String, hostHeader: String?): Boolean {
+            if (hostHeader.isNullOrBlank()) return false
+            val trimmed = referer.trim()
+            if (trimmed.length <= 7 || !trimmed.substring(0, 7).equals("http://", ignoreCase = true)) {
+                return false
+            }
+            var end = trimmed.length
+            for (i in 7 until trimmed.length) {
+                val ch = trimmed[i]
+                if (ch == '/' || ch == '?' || ch == '#') {
+                    end = i
+                    break
+                }
+            }
+            return isSameOrigin(trimmed.substring(0, end), hostHeader)
         }
 
         /**
@@ -2682,26 +2910,197 @@ class LanStudioServer(
             val clean = host.trim().removePrefix("[").removeSuffix("]").substringBefore('%')
             if (clean.equals("localhost", ignoreCase = true)) return true
 
-            // Syntactic IPv4 check (a.b.c.d)
-            val v4Parts = clean.split('.')
-            if (v4Parts.size == 4 && v4Parts.all { it.isNotEmpty() && it.length <= 3 && it.all(Char::isDigit) }) {
-                val bytes = ByteArray(4)
-                for (i in 0..3) {
-                    val v = v4Parts[i].toIntOrNull() ?: return false
-                    if (v !in 0..255) return false
-                    bytes[i] = v.toByte()
-                }
+            // Syntactic IPv4 check (a.b.c.d, rejecting leading-zero octets)
+            if (isValidIpv4Literal(clean)) {
+                val v4Parts = clean.split('.')
+                val bytes = ByteArray(4) { i -> v4Parts[i].toInt().toByte() }
                 val addr = runCatching { InetAddress.getByAddress(bytes) }.getOrNull() ?: return false
                 return isAllowedLanAddress(addr)
             }
 
-            // Syntactic IPv6 literal check (must contain ':')
-            if (clean.contains(':') && clean.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+            // Syntactic IPv6 literal check (validated strictly before InetAddress parsing; zero DNS)
+            if (isValidIpv6AddressSyntax(clean)) {
                 val addr = runCatching { InetAddress.getByName(clean) }.getOrNull() ?: return false
                 return isAllowedLanAddress(addr)
             }
 
             return false
+        }
+
+        private fun parseHostAuthority(raw: String, defaultPort: Int = 80): ParsedHostAuthority? {
+            if (raw.isEmpty()) return null
+            for (ch in raw) {
+                if (ch.code <= 0x20 || ch.code >= 0x7F) return null
+                if (ch == '@' || ch == '/' || ch == '\\' || ch == '?' || ch == '#' || ch == ',' || ch == ';') {
+                    return null
+                }
+            }
+            if (raw[0] == '[') {
+                val closeIdx = raw.indexOf(']')
+                if (closeIdx <= 1) return null
+                if (raw.indexOf('[', 1) >= 0 || raw.indexOf(']', closeIdx + 1) >= 0) return null
+                val inside = raw.substring(1, closeIdx)
+                val tail = raw.substring(closeIdx + 1)
+                val port = when {
+                    tail.isEmpty() -> defaultPort
+                    tail[0] == ':' -> parseStrictPort(tail.substring(1)) ?: return null
+                    else -> return null
+                }
+                val normalizedIpv6 = parseAndNormalizeIpv6Literal(inside) ?: return null
+                return ParsedHostAuthority(
+                    normalizedHost = normalizedIpv6,
+                    effectivePort = port,
+                    isIpv4Literal = false,
+                    isIpv6Literal = true,
+                )
+            }
+
+            if (raw.contains('[') || raw.contains(']')) return null
+            val colonIdx = raw.indexOf(':')
+            val hostPart: String
+            val port: Int
+            if (colonIdx >= 0) {
+                if (raw.indexOf(':', colonIdx + 1) >= 0) return null
+                hostPart = raw.substring(0, colonIdx)
+                port = parseStrictPort(raw.substring(colonIdx + 1)) ?: return null
+            } else {
+                hostPart = raw
+                port = defaultPort
+            }
+            if (hostPart.isEmpty()) return null
+
+            if (isValidIpv4Literal(hostPart)) {
+                return ParsedHostAuthority(
+                    normalizedHost = hostPart,
+                    effectivePort = port,
+                    isIpv4Literal = true,
+                    isIpv6Literal = false,
+                )
+            }
+
+            val lower = hostPart.lowercase(Locale.ROOT)
+            val bare = if (lower.endsWith('.')) lower.dropLast(1) else lower
+            if (bare.isEmpty() || bare.length > 253) return null
+            val labels = bare.split('.')
+            if (!labels.all(::isValidRfc1123Label)) return null
+            return ParsedHostAuthority(
+                normalizedHost = lower,
+                effectivePort = port,
+                isIpv4Literal = false,
+                isIpv6Literal = false,
+            )
+        }
+
+        private fun parseStrictPort(portStr: String): Int? {
+            if (portStr.isEmpty() || portStr.length > 5 || portStr[0] == '0') return null
+            for (ch in portStr) {
+                if (ch !in '0'..'9') return null
+            }
+            val port = portStr.toIntOrNull() ?: return null
+            return if (port in 1..65535) port else null
+        }
+
+        private fun isValidIpv4Literal(s: String): Boolean {
+            val parts = s.split('.')
+            if (parts.size != 4) return false
+            for (part in parts) {
+                if (part.isEmpty() || part.length > 3) return false
+                if (part.length > 1 && part[0] == '0') return false
+                var value = 0
+                for (ch in part) {
+                    if (ch !in '0'..'9') return false
+                    value = value * 10 + (ch - '0')
+                }
+                if (value > 255) return false
+            }
+            return true
+        }
+
+        private fun parseAndNormalizeIpv6Literal(raw: String): String? {
+            if (raw.isEmpty() || raw.length > 128) return null
+            val pctIdx = raw.indexOf('%')
+            val addrPart: String
+            val normalizedZone: String?
+            if (pctIdx >= 0) {
+                addrPart = raw.substring(0, pctIdx)
+                val rawZone = raw.substring(pctIdx + 1)
+                val zone = if (rawZone.startsWith("25")) rawZone.substring(2) else rawZone
+                if (zone.isEmpty() || zone.length > 64) return null
+                for (ch in zone) {
+                    val ok = ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' ||
+                        ch == '_' || ch == '-' || ch == '.' || ch == '~'
+                    if (!ok) return null
+                }
+                normalizedZone = zone.lowercase(Locale.ROOT)
+            } else {
+                addrPart = raw
+                normalizedZone = null
+            }
+            if (!isValidIpv6AddressSyntax(addrPart)) return null
+            val parsedAddr = runCatching { InetAddress.getByName(addrPart) }.getOrNull()
+            val canonicalAddr = when (parsedAddr) {
+                is Inet6Address -> parsedAddr.hostAddress?.substringBefore('%')?.lowercase(Locale.ROOT)
+                is Inet4Address -> "::ffff:${parsedAddr.hostAddress}"
+                else -> null
+            } ?: addrPart.lowercase(Locale.ROOT)
+            return if (normalizedZone != null) "$canonicalAddr%$normalizedZone" else canonicalAddr
+        }
+
+        private fun isValidIpv6AddressSyntax(addr: String): Boolean {
+            if (addr.isEmpty() || !addr.contains(':')) return false
+            val doubleColon = addr.indexOf("::")
+            if (doubleColon >= 0) {
+                if (addr.indexOf("::", doubleColon + 2) >= 0) return false
+                val leftStr = addr.substring(0, doubleColon)
+                val rightStr = addr.substring(doubleColon + 2)
+                if (leftStr.startsWith(':') || leftStr.endsWith(':')) return false
+                if (rightStr.startsWith(':') || rightStr.endsWith(':')) return false
+
+                val leftGroups = if (leftStr.isEmpty()) emptyList() else leftStr.split(':')
+                val rightGroups = if (rightStr.isEmpty()) emptyList() else rightStr.split(':')
+                if (!leftGroups.all(::isValidIpv6Hextet)) return false
+
+                val totalGroups = if (rightGroups.isNotEmpty() && rightGroups.last().contains('.')) {
+                    if (!isValidIpv4Literal(rightGroups.last())) return false
+                    if (!rightGroups.dropLast(1).all(::isValidIpv6Hextet)) return false
+                    leftGroups.size + (rightGroups.size - 1) + 2
+                } else {
+                    if (!rightGroups.all(::isValidIpv6Hextet)) return false
+                    leftGroups.size + rightGroups.size
+                }
+                return totalGroups < 8
+            } else {
+                if (addr.startsWith(':') || addr.endsWith(':')) return false
+                val groups = addr.split(':')
+                return if (groups.last().contains('.')) {
+                    groups.size == 7 &&
+                        groups.dropLast(1).all(::isValidIpv6Hextet) &&
+                        isValidIpv4Literal(groups.last())
+                } else {
+                    groups.size == 8 && groups.all(::isValidIpv6Hextet)
+                }
+            }
+        }
+
+        private fun isValidIpv6Hextet(group: String): Boolean {
+            if (group.length !in 1..4) return false
+            for (ch in group) {
+                val ok = ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+                if (!ok) return false
+            }
+            return true
+        }
+
+        private fun isValidRfc1123Label(label: String): Boolean {
+            if (label.length !in 1..63) return false
+            val first = label.first()
+            val last = label.last()
+            if (first !in 'a'..'z' && first !in '0'..'9') return false
+            if (last !in 'a'..'z' && last !in '0'..'9') return false
+            for (ch in label) {
+                if (ch !in 'a'..'z' && ch !in '0'..'9' && ch != '-') return false
+            }
+            return true
         }
 
         internal fun parseByteRange(rangeHeader: String, totalSize: Long): Pair<Long, Long>? {
@@ -2897,12 +3296,31 @@ class LanStudioServer(
             reason: String,
             headers: List<Pair<String, String>>,
         ) {
-            val sb = StringBuilder(256)
+            val sb = StringBuilder(384)
             sb.append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n")
+            var hasContentTypeOptions = false
+            var hasReferrerPolicy = false
+            var hasFrameOptions = false
+            var hasCsp = false
             for ((k, v) in headers) {
+                if (k.equals("X-Content-Type-Options", ignoreCase = true)) hasContentTypeOptions = true
+                if (k.equals("Referrer-Policy", ignoreCase = true)) hasReferrerPolicy = true
+                if (k.equals("X-Frame-Options", ignoreCase = true)) hasFrameOptions = true
+                if (k.equals("Content-Security-Policy", ignoreCase = true)) hasCsp = true
                 sb.append(k).append(": ").append(v).append("\r\n")
             }
-            sb.append("X-Content-Type-Options: nosniff\r\n")
+            if (!hasContentTypeOptions) {
+                sb.append("X-Content-Type-Options: nosniff\r\n")
+            }
+            if (!hasReferrerPolicy) {
+                sb.append("Referrer-Policy: no-referrer\r\n")
+            }
+            if (!hasFrameOptions) {
+                sb.append("X-Frame-Options: DENY\r\n")
+            }
+            if (!hasCsp) {
+                sb.append("Content-Security-Policy: frame-ancestors 'none'\r\n")
+            }
             sb.append("Date: ").append(httpDateNow()).append("\r\n\r\n")
             out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
         }
@@ -2960,13 +3378,14 @@ class LanStudioServer(
             headOnly: Boolean,
             close: Boolean,
             extraFields: List<Pair<String, JsonValue>> = emptyList(),
+            extraHeaders: List<Pair<String, String>> = emptyList(),
         ) {
             val map = LinkedHashMap<String, JsonValue>()
             map["ok"] = JsonValue.Bool(false)
             map["error"] = JsonValue.Str(message)
             for ((k, v) in extraFields) map[k] = v
             val bytes = LanJson.stringify(JsonValue.Obj(map)).toByteArray(Charsets.UTF_8)
-            writeSimpleResponse(out, status, reason, "application/json; charset=utf-8", bytes, headOnly, close)
+            writeSimpleResponse(out, status, reason, "application/json; charset=utf-8", bytes, headOnly, close, extraHeaders)
         }
 
         private fun httpDateNow(): String {
@@ -3412,6 +3831,148 @@ private class MultipartPartInputStream(
             return i
         }
         return -1
+    }
+}
+
+/**
+ * Thread-safe, bounded per-client-IP brute-force limiter shared across all LAN PIN entry points
+ * (`POST /api/auth`, `GET/HEAD /?token=`, and `/api/...` header/query/cookie checks).
+ */
+internal class LanPinRateLimiter(
+    private val maxFailedAttempts: Int = DEFAULT_MAX_FAILED_ATTEMPTS,
+    private val failureWindowMs: Long = DEFAULT_FAILURE_WINDOW_MS,
+    private val baseLockoutMs: Long = DEFAULT_BASE_LOCKOUT_MS,
+    private val maxLockoutMs: Long = DEFAULT_MAX_LOCKOUT_MS,
+    private val maxTrackedClients: Int = DEFAULT_MAX_TRACKED_CLIENTS,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    private data class ClientAttemptState(
+        var consecutiveFailures: Int = 0,
+        var firstFailureMs: Long? = null,
+        var lastSeenMs: Long = 0L,
+        var lockedUntilMs: Long? = null,
+        var lockoutCount: Int = 0,
+    )
+
+    // Access-ordered map for O(1) LRU eviction when capacity is reached.
+    private val entries = LinkedHashMap<String, ClientAttemptState>(16, 0.75f, true)
+
+    @Synchronized
+    fun checkLockedOutSeconds(clientIp: String): Long? {
+        val now = clockMs()
+        val state = entries[clientIp] ?: return null
+        state.lastSeenMs = now
+        val lockedUntil = state.lockedUntilMs
+        if (lockedUntil != null) {
+            if (lockedUntil > now) {
+                return ceilSeconds(lockedUntil - now)
+            }
+            if (now - lockedUntil >= failureWindowMs) {
+                entries.remove(clientIp)
+            } else {
+                state.lockedUntilMs = null
+                state.consecutiveFailures = 0
+                state.firstFailureMs = null
+            }
+        }
+        return null
+    }
+
+    /**
+     * Records a failed PIN verification attempt for [clientIp].
+     * Returns the remaining lockout duration in seconds (`Retry-After`) if locked out, or `null`.
+     */
+    @Synchronized
+    fun recordFailure(clientIp: String): Long? {
+        val now = clockMs()
+        pruneStaleLocked(now)
+        val existing = entries[clientIp]
+        val state = if (existing != null) {
+            existing
+        } else {
+            evictIfAtCapacityLocked(now)
+            ClientAttemptState(lastSeenMs = now).also { entries[clientIp] = it }
+        }
+        state.lastSeenMs = now
+
+        val lockedUntil = state.lockedUntilMs
+        if (lockedUntil != null) {
+            if (lockedUntil > now) {
+                return ceilSeconds(lockedUntil - now)
+            }
+            if (now - lockedUntil >= failureWindowMs) {
+                state.lockoutCount = 0
+            }
+            state.lockedUntilMs = null
+            state.consecutiveFailures = 0
+            state.firstFailureMs = null
+        }
+
+        val firstFailure = state.firstFailureMs
+        if (state.consecutiveFailures == 0 || firstFailure == null || now - firstFailure > failureWindowMs) {
+            state.consecutiveFailures = 1
+            state.firstFailureMs = now
+        } else {
+            state.consecutiveFailures++
+        }
+
+        if (state.consecutiveFailures >= maxFailedAttempts) {
+            state.lockoutCount = (state.lockoutCount + 1).coerceAtMost(10)
+            val multiplier = 1L shl (state.lockoutCount - 1).coerceAtMost(4)
+            val lockoutMs = minOf(baseLockoutMs * multiplier, maxLockoutMs)
+            state.lockedUntilMs = now + lockoutMs
+            state.consecutiveFailures = 0
+            state.firstFailureMs = null
+            return ceilSeconds(lockoutMs)
+        }
+        return null
+    }
+
+    @Synchronized
+    fun recordSuccess(clientIp: String) {
+        entries.remove(clientIp)
+    }
+
+    @Synchronized
+    fun reset() {
+        entries.clear()
+    }
+
+    @Synchronized
+    internal fun trackedClientCount(): Int = entries.size
+
+    private fun pruneStaleLocked(now: Long) {
+        if (entries.isEmpty()) return
+        val it = entries.entries.iterator()
+        while (it.hasNext()) {
+            val st = it.next().value
+            val lockedUntil = st.lockedUntilMs
+            val activeLock = lockedUntil != null && lockedUntil > now
+            if (!activeLock && now - st.lastSeenMs >= failureWindowMs) {
+                it.remove()
+            }
+        }
+    }
+
+    private fun evictIfAtCapacityLocked(now: Long) {
+        val cap = maxTrackedClients.coerceAtLeast(1)
+        while (entries.size >= cap) {
+            val nonLockedKey = entries.entries.firstOrNull { (_, st) ->
+                val lockedUntil = st.lockedUntilMs
+                lockedUntil == null || lockedUntil <= now
+            }?.key ?: entries.keys.firstOrNull() ?: break
+            entries.remove(nonLockedKey)
+        }
+    }
+
+    private fun ceilSeconds(ms: Long): Long = ((ms + 999L) / 1000L).coerceAtLeast(1L)
+
+    companion object {
+        const val DEFAULT_MAX_FAILED_ATTEMPTS = 5
+        const val DEFAULT_FAILURE_WINDOW_MS = 5 * 60_000L
+        const val DEFAULT_BASE_LOCKOUT_MS = 60_000L
+        const val DEFAULT_MAX_LOCKOUT_MS = 15 * 60_000L
+        const val DEFAULT_MAX_TRACKED_CLIENTS = 256
     }
 }
 

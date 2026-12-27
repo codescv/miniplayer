@@ -29,6 +29,8 @@ internal class LanHttpException(
     val status: Int,
     val reason: String,
     override val message: String,
+    val extraHeaders: List<Pair<String, String>> = emptyList(),
+    val extraJsonFields: List<Pair<String, JsonValue>> = emptyList(),
 ) : IOException(message)
 
 data class StreamableResource(
