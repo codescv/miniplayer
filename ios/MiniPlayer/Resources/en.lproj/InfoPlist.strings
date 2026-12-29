@@ -1,0 +1,2 @@
+"NSLocalNetworkUsageDescription" = "Play runs a Web Studio on your Wi-Fi so you can upload tracks and edit practice markers from your computer.";
+"NSMicrophoneUsageDescription" = "Play uses your USB audio interface or audio input for live guitar amp modeling, chromatic tuning, and DI audition recording.";

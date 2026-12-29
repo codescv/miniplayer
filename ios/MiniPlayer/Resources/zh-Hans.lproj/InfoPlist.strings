@@ -1,0 +1,2 @@
+"NSLocalNetworkUsageDescription" = "Play 会在你的 Wi-Fi 局域网内运行网页管理台，方便你从电脑上传曲目并编辑练习标记。";
+"NSMicrophoneUsageDescription" = "Play 需要访问你的 USB 声卡或音频输入，用于实时吉他 NAM 音箱模拟、调音表和干声循环试音。";

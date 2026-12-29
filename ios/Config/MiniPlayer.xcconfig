@@ -1,0 +1,10 @@
+// MiniPlayer iOS app settings (MiniPlayer target, Debug + Release).
+// Versions move in lockstep with Android app/build.gradle.kts:
+// MARKETING_VERSION = versionName, CURRENT_PROJECT_VERSION = versionCode.
+MARKETING_VERSION = 1.4.12
+CURRENT_PROJECT_VERSION = 10412
+PRODUCT_BUNDLE_IDENTIFIER = com.miniplayer.app
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+
+// Optional git-ignored local overrides (see Signing.local.xcconfig.example).
+#include? "Signing.local.xcconfig"

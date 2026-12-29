@@ -26,3 +26,12 @@ captures/
 .worktrees/
 
 app/.cxx/
+
+# iOS local builds & generated dependencies
+ios/build/
+ios/output/
+ios/DerivedData/
+ios/Config/Signing.local.xcconfig
+ios/Vendor/
+*.xcarchive
+*.ipa

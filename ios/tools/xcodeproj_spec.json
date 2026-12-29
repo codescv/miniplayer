@@ -1,0 +1,179 @@
+{
+  "project_name": "MiniPlayer",
+  "object_version": 77,
+  "development_region": "en",
+  "known_regions": ["en", "Base", "ja", "zh-Hans"],
+  "xcconfig": "Config/MiniPlayer.xcconfig",
+  "info_plist": "Config/Info.plist",
+  "bridging_header": "Config/MiniPlayer-Bridging-Header.h",
+  "vendor_xcframeworks": [
+    "Vendor/dav1d.xcframework",
+    "Vendor/libvpx.xcframework"
+  ],
+  "static_libraries": [
+    {
+      "name": "MiniPlayerAmpCoreCC",
+      "product_name": "libMiniPlayerAmpCoreCC.a",
+      "sources": [
+        "Native/AmpDSP/AmpSignalChain.cc",
+        "Native/AmpDSP/NamModelEngine.cc"
+      ],
+      "headers": [
+        "Native/AmpDSP/AmpSignalChain.h",
+        "Native/AmpDSP/NamModelEngine.h"
+      ],
+      "dependencies": [],
+      "system_frameworks": ["Accelerate"],
+      "vendor_xcframeworks": [],
+      "build_settings": {
+        "CLANG_CXX_LANGUAGE_STANDARD": "c++20",
+        "GCC_OPTIMIZATION_LEVEL": "3",
+        "HEADER_SEARCH_PATHS": [
+          "$(inherited)",
+          "$(SRCROOT)/Native/AmpDSP"
+        ],
+        "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator"
+      }
+    },
+    {
+      "name": "MiniPlayerAmpDSP",
+      "product_name": "libMiniPlayerAmpDSP.a",
+      "sources": [
+        "Native/AmpDSP/MiniPlayerAmpEngine.mm"
+      ],
+      "headers": [
+        "Native/AmpDSP/MiniPlayerAmpEngine.h"
+      ],
+      "dependencies": ["MiniPlayerAmpCoreCC"],
+      "system_frameworks": [
+        "AVFoundation",
+        "Accelerate",
+        "AudioToolbox",
+        "Foundation"
+      ],
+      "vendor_xcframeworks": [],
+      "build_settings": {
+        "CLANG_CXX_LANGUAGE_STANDARD": "c++20",
+        "CLANG_ENABLE_OBJC_ARC": "YES",
+        "GCC_OPTIMIZATION_LEVEL": "3",
+        "HEADER_SEARCH_PATHS": [
+          "$(inherited)",
+          "$(SRCROOT)/Native/AmpDSP"
+        ],
+        "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator"
+      }
+    },
+    {
+      "name": "MiniPlayerVideoDecoder",
+      "product_name": "libMiniPlayerVideoDecoder.a",
+      "sources": [
+        "Native/VideoDecoder/MiniPlayerHardwareVideoDecoder.m",
+        "Native/VideoDecoder/MiniPlayerSoftwareVideoDecoder.m",
+        "Native/VideoDecoder/MiniPlayerVideoDecoding.m"
+      ],
+      "headers": [
+        "Native/VideoDecoder/MiniPlayerHardwareVideoDecoder.h",
+        "Native/VideoDecoder/MiniPlayerSoftwareVideoDecoder.h",
+        "Native/VideoDecoder/MiniPlayerVideoDecoding.h"
+      ],
+      "dependencies": [],
+      "system_frameworks": [
+        "CoreMedia",
+        "CoreVideo",
+        "Foundation",
+        "VideoToolbox"
+      ],
+      "vendor_xcframeworks": [
+        "Vendor/dav1d.xcframework",
+        "Vendor/libvpx.xcframework"
+      ],
+      "check_script": {
+        "name": "Check Vendor XCFrameworks",
+        "script": "if [ ! -d \"${SRCROOT}/Vendor/dav1d.xcframework\" ] || [ ! -d \"${SRCROOT}/Vendor/libvpx.xcframework\" ]; then\n  echo \"error: Prebuilt dav1d/libvpx xcframeworks are missing under ios/Vendor/. Run 'bash ios/scripts/build-deps.sh' on macOS (requires Homebrew meson, ninja, nasm), then build again.\"\n  exit 1\nfi\n"
+      },
+      "build_settings": {
+        "CLANG_ENABLE_OBJC_ARC": "YES",
+        "HEADER_SEARCH_PATHS": [
+          "$(inherited)",
+          "$(SRCROOT)/Native/VideoDecoder"
+        ],
+        "HEADER_SEARCH_PATHS[sdk=iphoneos*]": [
+          "$(inherited)",
+          "$(SRCROOT)/Native/VideoDecoder",
+          "$(SRCROOT)/Vendor/dav1d.xcframework/ios-arm64/Headers",
+          "$(SRCROOT)/Vendor/libvpx.xcframework/ios-arm64/Headers"
+        ],
+        "HEADER_SEARCH_PATHS[sdk=iphonesimulator*]": [
+          "$(inherited)",
+          "$(SRCROOT)/Native/VideoDecoder",
+          "$(SRCROOT)/Vendor/dav1d.xcframework/ios-arm64_x86_64-simulator/Headers",
+          "$(SRCROOT)/Vendor/libvpx.xcframework/ios-arm64_x86_64-simulator/Headers"
+        ],
+        "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator"
+      }
+    }
+  ],
+  "app_target": {
+    "name": "MiniPlayer",
+    "product_name": "MiniPlayer",
+    "synchronized_group": "MiniPlayer",
+    "folder_resources": [
+      "BundleResources/TonePack"
+    ],
+    "dependencies": [
+      "MiniPlayerAmpCoreCC",
+      "MiniPlayerAmpDSP",
+      "MiniPlayerVideoDecoder"
+    ],
+    "vendor_xcframeworks": [
+      "Vendor/dav1d.xcframework",
+      "Vendor/libvpx.xcframework"
+    ],
+    "system_frameworks": [],
+    "check_script": {
+      "name": "Check Vendor XCFrameworks",
+      "script": "if [ ! -d \"${SRCROOT}/Vendor/dav1d.xcframework\" ] || [ ! -d \"${SRCROOT}/Vendor/libvpx.xcframework\" ]; then\n  echo \"error: Prebuilt dav1d/libvpx xcframeworks are missing under ios/Vendor/. Run 'bash ios/scripts/build-deps.sh' on macOS (requires Homebrew meson, ninja, nasm), then build again.\"\n  exit 1\nfi\n"
+    },
+    "build_settings": {
+      "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
+      "CODE_SIGN_STYLE": "Automatic",
+      "ENABLE_USER_SCRIPT_SANDBOXING": "NO",
+      "GENERATE_INFOPLIST_FILE": "NO",
+      "INFOPLIST_FILE": "Config/Info.plist",
+      "HEADER_SEARCH_PATHS": [
+        "$(inherited)",
+        "$(SRCROOT)/Native/AmpDSP",
+        "$(SRCROOT)/Native/VideoDecoder"
+      ],
+      "LD_RUNPATH_SEARCH_PATHS": [
+        "$(inherited)",
+        "@executable_path/Frameworks"
+      ],
+      "OTHER_LDFLAGS": [
+        "$(inherited)",
+        "-lc++",
+        "-framework",
+        "Accelerate",
+        "-framework",
+        "AVFoundation",
+        "-framework",
+        "AudioToolbox",
+        "-framework",
+        "CoreMedia",
+        "-framework",
+        "CoreVideo",
+        "-framework",
+        "VideoToolbox"
+      ],
+      "PRODUCT_NAME": "MiniPlayer",
+      "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator",
+      "SUPPORTS_MACCATALYST": "NO",
+      "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD": "NO",
+      "SWIFT_EMIT_LOC_STRINGS": "NO",
+      "SWIFT_OBJC_BRIDGING_HEADER": "Config/MiniPlayer-Bridging-Header.h",
+      "SWIFT_OPTIMIZATION_LEVEL": "-O",
+      "SWIFT_VERSION": "5.0",
+      "TARGETED_DEVICE_FAMILY": "1,2"
+    }
+  }
+}

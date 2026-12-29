@@ -1,0 +1,793 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		E93B7FDB8C5906427476D22C /* AmpSignalChain.cc in Sources */ = {isa = PBXBuildFile; fileRef = 93940572AD24C3C79F7A6D6D /* AmpSignalChain.cc */; };
+		1F0E0A8735A07E23157D0844 /* NamModelEngine.cc in Sources */ = {isa = PBXBuildFile; fileRef = 9C751BA91C0CC55332793178 /* NamModelEngine.cc */; };
+		03745417B7DDBFA16BE21FD8 /* Accelerate.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0F62DDADB8A69ACB78F88821 /* Accelerate.framework */; };
+		EFBF0A1AEE0458699E3A1EEE /* MiniPlayerAmpEngine.mm in Sources */ = {isa = PBXBuildFile; fileRef = D3E6585D2BDDB8F76CD71B9B /* MiniPlayerAmpEngine.mm */; };
+		5D41C407618CEB77333B44D4 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E4370FF3FFABD6E41269F77C /* AVFoundation.framework */; };
+		61B5989B517166DB5C6EDA99 /* Accelerate.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0F62DDADB8A69ACB78F88821 /* Accelerate.framework */; };
+		01BDD13D04B42BC39D3D6387 /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0A671FCE12054650E801D783 /* AudioToolbox.framework */; };
+		945B471113F348E034305A0F /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 14BC4D0F32FDEDAF0EF18C3C /* Foundation.framework */; };
+		54D0958814B09902CB8511B8 /* MiniPlayerHardwareVideoDecoder.m in Sources */ = {isa = PBXBuildFile; fileRef = 3E5DAC370F8B72B759C695EE /* MiniPlayerHardwareVideoDecoder.m */; };
+		37240A00355F319D37EE0A65 /* MiniPlayerSoftwareVideoDecoder.m in Sources */ = {isa = PBXBuildFile; fileRef = B58E58E94867F3B98C6659DA /* MiniPlayerSoftwareVideoDecoder.m */; };
+		69791D3B6CB1F18F32286991 /* MiniPlayerVideoDecoding.m in Sources */ = {isa = PBXBuildFile; fileRef = 0B58DE3F74BC14B91A9DB676 /* MiniPlayerVideoDecoding.m */; };
+		4A7458FF13C01C9C7FA7D423 /* CoreMedia.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 43698DEDA84BAB192891E738 /* CoreMedia.framework */; };
+		691D55D56413B10BDE0F6058 /* CoreVideo.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 48CC649A37ACF5C51E0D1636 /* CoreVideo.framework */; };
+		D15DA2CD3C040043005DEBAD /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 14BC4D0F32FDEDAF0EF18C3C /* Foundation.framework */; };
+		05901A6231E479EE63215851 /* VideoToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 141013BC43446C61B162A9AA /* VideoToolbox.framework */; };
+		EBDF10D580F9CF152DCC6C0F /* dav1d.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 90C6B84CB9157C3AED3EFC0F /* dav1d.xcframework */; };
+		E23FE9885D29FD8EBB093989 /* libvpx.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 35EE0ACBD3C0E64F740093C7 /* libvpx.xcframework */; };
+		B46CD9F2C85BF590AA86DE87 /* libMiniPlayerAmpCoreCC.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 77785FE458C80A335CE313C8 /* libMiniPlayerAmpCoreCC.a */; };
+		48FC23AD2165A6679FCE4523 /* libMiniPlayerAmpDSP.a in Frameworks */ = {isa = PBXBuildFile; fileRef = F3714CC8A0972F101BD8F98A /* libMiniPlayerAmpDSP.a */; };
+		159294706A954A88FE566F82 /* libMiniPlayerVideoDecoder.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 17FC1C48B72F15BD50A4E373 /* libMiniPlayerVideoDecoder.a */; };
+		F8E0ADA49CCFB0947D2318FF /* dav1d.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 90C6B84CB9157C3AED3EFC0F /* dav1d.xcframework */; };
+		F86F79AD6286F0C3101FCF16 /* libvpx.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 35EE0ACBD3C0E64F740093C7 /* libvpx.xcframework */; };
+		83A571B5F07451A6C547658B /* TonePack in Resources */ = {isa = PBXBuildFile; fileRef = 83457174DD93070A784ADAC0 /* TonePack */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		728D24D9EA7BC4DF08A1B95E /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 486297443822A52A32D3A1E7 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 487AD56BAFEC46EDD2499DF0;
+			remoteInfo = MiniPlayerAmpCoreCC;
+		};
+		DD08E0A9AE4113E0A6583E2D /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 486297443822A52A32D3A1E7 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 487AD56BAFEC46EDD2499DF0;
+			remoteInfo = MiniPlayerAmpCoreCC;
+		};
+		2DA45EF3B2E36668925CDAC9 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 486297443822A52A32D3A1E7 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = BA862039C7A3B0881456914D;
+			remoteInfo = MiniPlayerAmpDSP;
+		};
+		A04963C1F3C35B8AC7385474 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 486297443822A52A32D3A1E7 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 960D4F9ED9FD37E2D88FAF5E;
+			remoteInfo = MiniPlayerVideoDecoder;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		7FED0A406373BCE83A8B839E /* MiniPlayer.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = MiniPlayer.xcconfig; sourceTree = "<group>"; };
+		9904F510163EDFED3505E2A4 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		F2B19A1C4D1612A9E367CFC3 /* MiniPlayer-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "MiniPlayer-Bridging-Header.h"; sourceTree = "<group>"; };
+		83457174DD93070A784ADAC0 /* TonePack */ = {isa = PBXFileReference; lastKnownFileType = folder; path = TonePack; sourceTree = "<group>"; };
+		90C6B84CB9157C3AED3EFC0F /* dav1d.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = dav1d.xcframework; sourceTree = "<group>"; };
+		35EE0ACBD3C0E64F740093C7 /* libvpx.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = libvpx.xcframework; sourceTree = "<group>"; };
+		E4370FF3FFABD6E41269F77C /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
+		0F62DDADB8A69ACB78F88821 /* Accelerate.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Accelerate.framework; path = System/Library/Frameworks/Accelerate.framework; sourceTree = SDKROOT; };
+		0A671FCE12054650E801D783 /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
+		43698DEDA84BAB192891E738 /* CoreMedia.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreMedia.framework; path = System/Library/Frameworks/CoreMedia.framework; sourceTree = SDKROOT; };
+		48CC649A37ACF5C51E0D1636 /* CoreVideo.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreVideo.framework; path = System/Library/Frameworks/CoreVideo.framework; sourceTree = SDKROOT; };
+		14BC4D0F32FDEDAF0EF18C3C /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
+		141013BC43446C61B162A9AA /* VideoToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = VideoToolbox.framework; path = System/Library/Frameworks/VideoToolbox.framework; sourceTree = SDKROOT; };
+		93940572AD24C3C79F7A6D6D /* AmpSignalChain.cc */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = AmpSignalChain.cc; sourceTree = "<group>"; };
+		831BF30D14BCCDC0C789B329 /* AmpSignalChain.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AmpSignalChain.h; sourceTree = "<group>"; };
+		F229992DFF16D06F203B3059 /* MiniPlayerAmpEngine.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MiniPlayerAmpEngine.h; sourceTree = "<group>"; };
+		D3E6585D2BDDB8F76CD71B9B /* MiniPlayerAmpEngine.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = MiniPlayerAmpEngine.mm; sourceTree = "<group>"; };
+		9C751BA91C0CC55332793178 /* NamModelEngine.cc */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = NamModelEngine.cc; sourceTree = "<group>"; };
+		467F6C86605889F175AB8AD6 /* NamModelEngine.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = NamModelEngine.h; sourceTree = "<group>"; };
+		69BA692678E4F0D4927B2A7F /* MiniPlayerHardwareVideoDecoder.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MiniPlayerHardwareVideoDecoder.h; sourceTree = "<group>"; };
+		3E5DAC370F8B72B759C695EE /* MiniPlayerHardwareVideoDecoder.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = MiniPlayerHardwareVideoDecoder.m; sourceTree = "<group>"; };
+		EEF46301CB538B70E08AD68F /* MiniPlayerSoftwareVideoDecoder.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MiniPlayerSoftwareVideoDecoder.h; sourceTree = "<group>"; };
+		B58E58E94867F3B98C6659DA /* MiniPlayerSoftwareVideoDecoder.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = MiniPlayerSoftwareVideoDecoder.m; sourceTree = "<group>"; };
+		A0B23D37A90AF53F696D6DA6 /* MiniPlayerVideoDecoding.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MiniPlayerVideoDecoding.h; sourceTree = "<group>"; };
+		0B58DE3F74BC14B91A9DB676 /* MiniPlayerVideoDecoding.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = MiniPlayerVideoDecoding.m; sourceTree = "<group>"; };
+		77785FE458C80A335CE313C8 /* libMiniPlayerAmpCoreCC.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libMiniPlayerAmpCoreCC.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		F3714CC8A0972F101BD8F98A /* libMiniPlayerAmpDSP.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libMiniPlayerAmpDSP.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		17FC1C48B72F15BD50A4E373 /* libMiniPlayerVideoDecoder.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libMiniPlayerVideoDecoder.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		EE602A0BB77F85D59CC1CF19 /* MiniPlayer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MiniPlayer.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		C758D16DE7C1AEE20AC882F8 /* MiniPlayer */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = MiniPlayer;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		19D82415335FBAD031F25DFC /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				03745417B7DDBFA16BE21FD8 /* Accelerate.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F37A8DBA046E5734CB194268 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5D41C407618CEB77333B44D4 /* AVFoundation.framework in Frameworks */,
+				61B5989B517166DB5C6EDA99 /* Accelerate.framework in Frameworks */,
+				01BDD13D04B42BC39D3D6387 /* AudioToolbox.framework in Frameworks */,
+				945B471113F348E034305A0F /* Foundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		497FE7FE9C73F8B475FF6664 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4A7458FF13C01C9C7FA7D423 /* CoreMedia.framework in Frameworks */,
+				691D55D56413B10BDE0F6058 /* CoreVideo.framework in Frameworks */,
+				D15DA2CD3C040043005DEBAD /* Foundation.framework in Frameworks */,
+				05901A6231E479EE63215851 /* VideoToolbox.framework in Frameworks */,
+				EBDF10D580F9CF152DCC6C0F /* dav1d.xcframework in Frameworks */,
+				E23FE9885D29FD8EBB093989 /* libvpx.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D61A4C27EB3073C0710CB6B6 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B46CD9F2C85BF590AA86DE87 /* libMiniPlayerAmpCoreCC.a in Frameworks */,
+				48FC23AD2165A6679FCE4523 /* libMiniPlayerAmpDSP.a in Frameworks */,
+				159294706A954A88FE566F82 /* libMiniPlayerVideoDecoder.a in Frameworks */,
+				F8E0ADA49CCFB0947D2318FF /* dav1d.xcframework in Frameworks */,
+				F86F79AD6286F0C3101FCF16 /* libvpx.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		FA2C6744A826F6A7F9F85A93 /* AmpDSP */ = {
+			isa = PBXGroup;
+			children = (
+				93940572AD24C3C79F7A6D6D /* AmpSignalChain.cc */,
+				831BF30D14BCCDC0C789B329 /* AmpSignalChain.h */,
+				F229992DFF16D06F203B3059 /* MiniPlayerAmpEngine.h */,
+				D3E6585D2BDDB8F76CD71B9B /* MiniPlayerAmpEngine.mm */,
+				9C751BA91C0CC55332793178 /* NamModelEngine.cc */,
+				467F6C86605889F175AB8AD6 /* NamModelEngine.h */,
+			);
+			path = AmpDSP;
+			sourceTree = "<group>";
+		};
+		E6706B84B4EE77EDAFC871C7 /* VideoDecoder */ = {
+			isa = PBXGroup;
+			children = (
+				69BA692678E4F0D4927B2A7F /* MiniPlayerHardwareVideoDecoder.h */,
+				3E5DAC370F8B72B759C695EE /* MiniPlayerHardwareVideoDecoder.m */,
+				EEF46301CB538B70E08AD68F /* MiniPlayerSoftwareVideoDecoder.h */,
+				B58E58E94867F3B98C6659DA /* MiniPlayerSoftwareVideoDecoder.m */,
+				A0B23D37A90AF53F696D6DA6 /* MiniPlayerVideoDecoding.h */,
+				0B58DE3F74BC14B91A9DB676 /* MiniPlayerVideoDecoding.m */,
+			);
+			path = VideoDecoder;
+			sourceTree = "<group>";
+		};
+		AA0596BBDB4DCC95D5D4F10C = {
+			isa = PBXGroup;
+			children = (
+				C758D16DE7C1AEE20AC882F8 /* MiniPlayer */,
+				54007E7B4606D3481E373F3A /* BundleResources */,
+				D0F0CD31393124F4B38C4828 /* Native */,
+				1B3039B2E15DD2AB7EA6156D /* Config */,
+				646899D46593647A8441FF1F /* Vendor */,
+				3C3E84839B99B59B50C6F000 /* Frameworks */,
+				AE7805B56D1DCAFAA071416F /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		1B3039B2E15DD2AB7EA6156D /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				7FED0A406373BCE83A8B839E /* MiniPlayer.xcconfig */,
+				9904F510163EDFED3505E2A4 /* Info.plist */,
+				F2B19A1C4D1612A9E367CFC3 /* MiniPlayer-Bridging-Header.h */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		54007E7B4606D3481E373F3A /* BundleResources */ = {
+			isa = PBXGroup;
+			children = (
+				83457174DD93070A784ADAC0 /* TonePack */,
+			);
+			path = BundleResources;
+			sourceTree = "<group>";
+		};
+		D0F0CD31393124F4B38C4828 /* Native */ = {
+			isa = PBXGroup;
+			children = (
+				FA2C6744A826F6A7F9F85A93 /* AmpDSP */,
+				E6706B84B4EE77EDAFC871C7 /* VideoDecoder */,
+			);
+			path = Native;
+			sourceTree = "<group>";
+		};
+		646899D46593647A8441FF1F /* Vendor */ = {
+			isa = PBXGroup;
+			children = (
+				90C6B84CB9157C3AED3EFC0F /* dav1d.xcframework */,
+				35EE0ACBD3C0E64F740093C7 /* libvpx.xcframework */,
+			);
+			path = Vendor;
+			sourceTree = "<group>";
+		};
+		3C3E84839B99B59B50C6F000 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				E4370FF3FFABD6E41269F77C /* AVFoundation.framework */,
+				0F62DDADB8A69ACB78F88821 /* Accelerate.framework */,
+				0A671FCE12054650E801D783 /* AudioToolbox.framework */,
+				43698DEDA84BAB192891E738 /* CoreMedia.framework */,
+				48CC649A37ACF5C51E0D1636 /* CoreVideo.framework */,
+				14BC4D0F32FDEDAF0EF18C3C /* Foundation.framework */,
+				141013BC43446C61B162A9AA /* VideoToolbox.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		AE7805B56D1DCAFAA071416F /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				EE602A0BB77F85D59CC1CF19 /* MiniPlayer.app */,
+				77785FE458C80A335CE313C8 /* libMiniPlayerAmpCoreCC.a */,
+				F3714CC8A0972F101BD8F98A /* libMiniPlayerAmpDSP.a */,
+				17FC1C48B72F15BD50A4E373 /* libMiniPlayerVideoDecoder.a */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		487AD56BAFEC46EDD2499DF0 /* MiniPlayerAmpCoreCC */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A909351ECB7A1984436FF646 /* Build configuration list for PBXNativeTarget "MiniPlayerAmpCoreCC" */;
+			buildPhases = (
+				6118AD05C67A9A498C6344A7 /* Sources */,
+				19D82415335FBAD031F25DFC /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = MiniPlayerAmpCoreCC;
+			productName = MiniPlayerAmpCoreCC;
+			productReference = 77785FE458C80A335CE313C8 /* libMiniPlayerAmpCoreCC.a */;
+			productType = "com.apple.product-type.library.static";
+		};
+		BA862039C7A3B0881456914D /* MiniPlayerAmpDSP */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 910017DE7EA71DEA953AC44E /* Build configuration list for PBXNativeTarget "MiniPlayerAmpDSP" */;
+			buildPhases = (
+				B5510FEFB867C414FA8F724E /* Sources */,
+				F37A8DBA046E5734CB194268 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				04DDD03C1358D8470082FCCE /* PBXTargetDependency */,
+			);
+			name = MiniPlayerAmpDSP;
+			productName = MiniPlayerAmpDSP;
+			productReference = F3714CC8A0972F101BD8F98A /* libMiniPlayerAmpDSP.a */;
+			productType = "com.apple.product-type.library.static";
+		};
+		960D4F9ED9FD37E2D88FAF5E /* MiniPlayerVideoDecoder */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E23334C8D971F339D854236A /* Build configuration list for PBXNativeTarget "MiniPlayerVideoDecoder" */;
+			buildPhases = (
+				F85BCFA77EDA286F8A97D552 /* Check Vendor XCFrameworks */,
+				3F6D14F61C675513B11ACA2D /* Sources */,
+				497FE7FE9C73F8B475FF6664 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = MiniPlayerVideoDecoder;
+			productName = MiniPlayerVideoDecoder;
+			productReference = 17FC1C48B72F15BD50A4E373 /* libMiniPlayerVideoDecoder.a */;
+			productType = "com.apple.product-type.library.static";
+		};
+		5DB6A54AEA88235FF42D06C3 /* MiniPlayer */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 52C9508928623320B936797C /* Build configuration list for PBXNativeTarget "MiniPlayer" */;
+			buildPhases = (
+				F4D5E7413599041A74ECC91F /* Check Vendor XCFrameworks */,
+				E9EF0A107A503989CFAA0DC2 /* Sources */,
+				D61A4C27EB3073C0710CB6B6 /* Frameworks */,
+				BA73E97CB25BB6C50197F83B /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				4BDACFE79AD14365F516A610 /* PBXTargetDependency */,
+				BAF1A293A9F84B5EA10BE49B /* PBXTargetDependency */,
+				3D29D3268E2A2C9D86CEF15D /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				C758D16DE7C1AEE20AC882F8 /* MiniPlayer */,
+			);
+			name = MiniPlayer;
+			packageProductDependencies = (
+			);
+			productName = MiniPlayer;
+			productReference = EE602A0BB77F85D59CC1CF19 /* MiniPlayer.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		486297443822A52A32D3A1E7 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					5DB6A54AEA88235FF42D06C3 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					487AD56BAFEC46EDD2499DF0 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					BA862039C7A3B0881456914D = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					960D4F9ED9FD37E2D88FAF5E = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = 83FA6F11F941702A6D335F76 /* Build configuration list for PBXProject "MiniPlayer" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+				ja,
+				"zh-Hans",
+			);
+			mainGroup = AA0596BBDB4DCC95D5D4F10C;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = AE7805B56D1DCAFAA071416F /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				5DB6A54AEA88235FF42D06C3 /* MiniPlayer */,
+				487AD56BAFEC46EDD2499DF0 /* MiniPlayerAmpCoreCC */,
+				BA862039C7A3B0881456914D /* MiniPlayerAmpDSP */,
+				960D4F9ED9FD37E2D88FAF5E /* MiniPlayerVideoDecoder */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		BA73E97CB25BB6C50197F83B /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				83A571B5F07451A6C547658B /* TonePack in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		F85BCFA77EDA286F8A97D552 /* Check Vendor XCFrameworks */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Check Vendor XCFrameworks";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "if [ ! -d \"${SRCROOT}/Vendor/dav1d.xcframework\" ] || [ ! -d \"${SRCROOT}/Vendor/libvpx.xcframework\" ]; then\n  echo \"error: Prebuilt dav1d/libvpx xcframeworks are missing under ios/Vendor/. Run 'bash ios/scripts/build-deps.sh' on macOS (requires Homebrew meson, ninja, nasm), then build again.\"\n  exit 1\nfi\n";
+			showEnvVarsInLog = 0;
+		};
+		F4D5E7413599041A74ECC91F /* Check Vendor XCFrameworks */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Check Vendor XCFrameworks";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "if [ ! -d \"${SRCROOT}/Vendor/dav1d.xcframework\" ] || [ ! -d \"${SRCROOT}/Vendor/libvpx.xcframework\" ]; then\n  echo \"error: Prebuilt dav1d/libvpx xcframeworks are missing under ios/Vendor/. Run 'bash ios/scripts/build-deps.sh' on macOS (requires Homebrew meson, ninja, nasm), then build again.\"\n  exit 1\nfi\n";
+			showEnvVarsInLog = 0;
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		6118AD05C67A9A498C6344A7 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E93B7FDB8C5906427476D22C /* AmpSignalChain.cc in Sources */,
+				1F0E0A8735A07E23157D0844 /* NamModelEngine.cc in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B5510FEFB867C414FA8F724E /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EFBF0A1AEE0458699E3A1EEE /* MiniPlayerAmpEngine.mm in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		3F6D14F61C675513B11ACA2D /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				54D0958814B09902CB8511B8 /* MiniPlayerHardwareVideoDecoder.m in Sources */,
+				37240A00355F319D37EE0A65 /* MiniPlayerSoftwareVideoDecoder.m in Sources */,
+				69791D3B6CB1F18F32286991 /* MiniPlayerVideoDecoding.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E9EF0A107A503989CFAA0DC2 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		04DDD03C1358D8470082FCCE /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 487AD56BAFEC46EDD2499DF0 /* MiniPlayerAmpCoreCC */;
+			targetProxy = 728D24D9EA7BC4DF08A1B95E /* PBXContainerItemProxy */;
+		};
+		4BDACFE79AD14365F516A610 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 487AD56BAFEC46EDD2499DF0 /* MiniPlayerAmpCoreCC */;
+			targetProxy = DD08E0A9AE4113E0A6583E2D /* PBXContainerItemProxy */;
+		};
+		BAF1A293A9F84B5EA10BE49B /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = BA862039C7A3B0881456914D /* MiniPlayerAmpDSP */;
+			targetProxy = 2DA45EF3B2E36668925CDAC9 /* PBXContainerItemProxy */;
+		};
+		3D29D3268E2A2C9D86CEF15D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 960D4F9ED9FD37E2D88FAF5E /* MiniPlayerVideoDecoder */;
+			targetProxy = A04963C1F3C35B8AC7385474 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		5BDD6052FAC1C8B0A52E3238 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7FED0A406373BCE83A8B839E /* MiniPlayer.xcconfig */;
+			buildSettings = {
+				CLANG_CXX_LANGUAGE_STANDARD = "c++20";
+				GCC_OPTIMIZATION_LEVEL = 3;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Native/AmpDSP",
+				);
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+			};
+			name = Debug;
+		};
+		FFD5420FB1D79299CA975B2E /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7FED0A406373BCE83A8B839E /* MiniPlayer.xcconfig */;
+			buildSettings = {
+				CLANG_CXX_LANGUAGE_STANDARD = "c++20";
+				GCC_OPTIMIZATION_LEVEL = 3;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Native/AmpDSP",
+				);
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+			};
+			name = Release;
+		};
+		311BBC99BF7BBABAFD8B9562 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7FED0A406373BCE83A8B839E /* MiniPlayer.xcconfig */;
+			buildSettings = {
+				CLANG_CXX_LANGUAGE_STANDARD = "c++20";
+				CLANG_ENABLE_OBJC_ARC = YES;
+				GCC_OPTIMIZATION_LEVEL = 3;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Native/AmpDSP",
+				);
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+			};
+			name = Debug;
+		};
+		E57BD287DBC2B9159ECD98F9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7FED0A406373BCE83A8B839E /* MiniPlayer.xcconfig */;
+			buildSettings = {
+				CLANG_CXX_LANGUAGE_STANDARD = "c++20";
+				CLANG_ENABLE_OBJC_ARC = YES;
+				GCC_OPTIMIZATION_LEVEL = 3;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Native/AmpDSP",
+				);
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+			};
+			name = Release;
+		};
+		76115F5E81C949BD1D8DDEBE /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7FED0A406373BCE83A8B839E /* MiniPlayer.xcconfig */;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_ARC = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Native/VideoDecoder",
+				);
+				"HEADER_SEARCH_PATHS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/Native/VideoDecoder",
+					"$(SRCROOT)/Vendor/dav1d.xcframework/ios-arm64/Headers",
+					"$(SRCROOT)/Vendor/libvpx.xcframework/ios-arm64/Headers",
+				);
+				"HEADER_SEARCH_PATHS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/Native/VideoDecoder",
+					"$(SRCROOT)/Vendor/dav1d.xcframework/ios-arm64_x86_64-simulator/Headers",
+					"$(SRCROOT)/Vendor/libvpx.xcframework/ios-arm64_x86_64-simulator/Headers",
+				);
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+			};
+			name = Debug;
+		};
+		F986FA773A786634810ED99B /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7FED0A406373BCE83A8B839E /* MiniPlayer.xcconfig */;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_ARC = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Native/VideoDecoder",
+				);
+				"HEADER_SEARCH_PATHS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/Native/VideoDecoder",
+					"$(SRCROOT)/Vendor/dav1d.xcframework/ios-arm64/Headers",
+					"$(SRCROOT)/Vendor/libvpx.xcframework/ios-arm64/Headers",
+				);
+				"HEADER_SEARCH_PATHS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"$(SRCROOT)/Native/VideoDecoder",
+					"$(SRCROOT)/Vendor/dav1d.xcframework/ios-arm64_x86_64-simulator/Headers",
+					"$(SRCROOT)/Vendor/libvpx.xcframework/ios-arm64_x86_64-simulator/Headers",
+				);
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+			};
+			name = Release;
+		};
+		B74D446F22653CCC7CA9C1FB /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7FED0A406373BCE83A8B839E /* MiniPlayer.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Native/AmpDSP",
+					"$(SRCROOT)/Native/VideoDecoder",
+				);
+				INFOPLIST_FILE = Config/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lc++",
+					"-framework",
+					Accelerate,
+					"-framework",
+					AVFoundation,
+					"-framework",
+					AudioToolbox,
+					"-framework",
+					CoreMedia,
+					"-framework",
+					CoreVideo,
+					"-framework",
+					VideoToolbox,
+				);
+				PRODUCT_NAME = MiniPlayer;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "Config/MiniPlayer-Bridging-Header.h";
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A95B13E8132BE887E61143B8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7FED0A406373BCE83A8B839E /* MiniPlayer.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/Native/AmpDSP",
+					"$(SRCROOT)/Native/VideoDecoder",
+				);
+				INFOPLIST_FILE = Config/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lc++",
+					"-framework",
+					Accelerate,
+					"-framework",
+					AVFoundation,
+					"-framework",
+					AudioToolbox,
+					"-framework",
+					CoreMedia,
+					"-framework",
+					CoreVideo,
+					"-framework",
+					VideoToolbox,
+				);
+				PRODUCT_NAME = MiniPlayer;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "Config/MiniPlayer-Bridging-Header.h";
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		61AB556809980874162A62B3 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7FED0A406373BCE83A8B839E /* MiniPlayer.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		5BC1B2C1E3C224A3F853F698 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7FED0A406373BCE83A8B839E /* MiniPlayer.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A909351ECB7A1984436FF646 /* Build configuration list for PBXNativeTarget "MiniPlayerAmpCoreCC" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5BDD6052FAC1C8B0A52E3238 /* Debug */,
+				FFD5420FB1D79299CA975B2E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		910017DE7EA71DEA953AC44E /* Build configuration list for PBXNativeTarget "MiniPlayerAmpDSP" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				311BBC99BF7BBABAFD8B9562 /* Debug */,
+				E57BD287DBC2B9159ECD98F9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		E23334C8D971F339D854236A /* Build configuration list for PBXNativeTarget "MiniPlayerVideoDecoder" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				76115F5E81C949BD1D8DDEBE /* Debug */,
+				F986FA773A786634810ED99B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		52C9508928623320B936797C /* Build configuration list for PBXNativeTarget "MiniPlayer" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B74D446F22653CCC7CA9C1FB /* Debug */,
+				A95B13E8132BE887E61143B8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		83FA6F11F941702A6D335F76 /* Build configuration list for PBXProject "MiniPlayer" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				61AB556809980874162A62B3 /* Debug */,
+				5BC1B2C1E3C224A3F853F698 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 486297443822A52A32D3A1E7 /* Project object */;
+}

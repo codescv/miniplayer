@@ -1,0 +1,2 @@
+"NSLocalNetworkUsageDescription" = "Play は同じ Wi-Fi 上で Web スタジオを起動し、パソコンからの曲のアップロードや練習マーカーの編集を行えるようにします。";
+"NSMicrophoneUsageDescription" = "Play は USB オーディオインターフェースまたはオーディオ入力を使用して、リアルタイムギターアンプモデリング、チューナー、DI ループ試聴を行います。";
